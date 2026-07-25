@@ -18,5 +18,7 @@ export function registerSystemApi(kernel: Kernel): void {
       setTimeout(() => launcher.terminateApplication(target.processAppId, reason), 0);
       return { success: true, data: targetPid };
     },
+    getSystemTime: () => Date.now(),
+    getHighResolutionTime: () => typeof performance !== 'undefined' ? performance.now() : Date.now(),
   }), ['process'], 'system');
 }

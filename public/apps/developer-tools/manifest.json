@@ -38,6 +38,29 @@
             "engine": "lua"
         },
         {
+            "id": "riscv-tester",
+            "name": "RISC-V 測試器",
+            "version": "1.0.0",
+            "main": "riscvtest.riscv",
+            "type": "Console",
+            "icon": "icon.svg",
+            "permissions": [
+                "*"
+            ],
+            "engine": "riscv"
+        },
+        {
+            "id": "quickjs-tester",
+            "name": "QuickJS 測試器",
+            "version": "1.0.0",
+            "main": "quickjstest.js",
+            "type": "Console",
+            "icon": "icon.svg",
+            "permissions": [
+                "*"
+            ]
+        },
+        {
             "id": "lua-window-demo",
             "name": "Lua 視窗 Demo",
             "version": "1.0.0",

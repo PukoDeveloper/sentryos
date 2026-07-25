@@ -239,7 +239,27 @@ class KernelConsole {
         ctx.writeLine('Error: ' + String(result.data ?? result.error));
       }
     });
+    this.commands.set('time', (ctx) => {
+      const now = Date.now();
+      const highRes = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const expr = ctx.args.join(' ');
+      if (!expr) {
+        ctx.writeLine(this.t('console.time.current')); 
+        ctx.writeLine(this.t('console.time.system') + new Date(now).toISOString());
+        ctx.writeLine(this.t('console.time.highRes') + highRes.toFixed(3) + ' ms');
+        return;
+      }
 
+      const start = highRes;
+      const result = this.runtime.execute(ctx.session.pid, expr);
+      const duration = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
+      if (result.success) {
+        ctx.writeLine(this.t('console.time.result') + String(result.data));
+      } else {
+        ctx.writeLine('Error: ' + String(result.data ?? result.error));
+      }
+      ctx.writeLine(this.t('console.time.duration') + duration.toFixed(3) + ' ms');
+    });
     // ── Library commands ────────────────────────────────
 
     this.commands.set('libs', (ctx) => {
