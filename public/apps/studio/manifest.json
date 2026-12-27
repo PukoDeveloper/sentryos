@@ -1,0 +1,25 @@
+{
+  "name": "SentryOS Studio",
+  "version": "0.1.0",
+  "description": "Editor and CLI for creating SentryOS applications.",
+  "apps": [
+    {
+      "id": "sentryos-studio-editor",
+      "name": "SentryOS Studio",
+      "main": "editor.js",
+      "type": "Window",
+      "engine": "quickjs",
+      "permissions": ["env.library.load", "file.read.user", "file.write.user", "file.list.user", "clipboard.write"],
+      "maxInstances": 1
+    },
+    {
+      "id": "sentryos-studio-cli",
+      "name": "SentryOS Studio CLI",
+      "main": "console.js",
+      "type": "Console",
+      "engine": "quickjs",
+      "permissions": ["file.read.user", "file.write.user", "file.list.user", "clipboard.write"],
+      "maxInstances": 1
+    }
+  ]
+}

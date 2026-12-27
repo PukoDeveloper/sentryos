@@ -63,6 +63,9 @@
                 "settings.read",
                 "settings.write",
                 "notification.send",
+                "storage.backup",
+                "permission.manage-permissions",
+                "process.terminate",
                 "network.status",
                 "network.manage",
                 "registry.read",
@@ -124,6 +127,25 @@
             ],
             "maxInstances": 4,
             "hidden": true
+        },
+        {
+            "id": "remote-app-manager-app",
+            "name": "遠端 App 管理",
+            "version": "1.0.0",
+            "main": "remote-app-manager.js",
+            "type": "Window",
+            "icon": "🌐",
+            "permissions": [
+                "window.create",
+                "event.subscribe.window.ui",
+                "event.emit.window.ui",
+                "env.library.load",
+                "file.read.sys",
+                "file.write.sys",
+                "file.list.sys",
+                "notification.send"
+            ],
+            "maxInstances": 1
         }
     ]
 }

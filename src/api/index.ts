@@ -14,6 +14,10 @@ import { registerDialogApi } from './dialogApi';
 import { registerInstallApi } from './installApi';
 import { registerClipboardApi } from './clipboardApi';
 import { registerAudioApi } from './audioApi';
+import { registerDateApi } from './dateApi';
+import { registerTextApi } from './textApi';
+import { registerBackupApi } from './backupApi';
+import { registerPermissionApi } from './permissionApi';
 
 export function registerAllHostApis(kernel: Kernel): void {
   registerUiApi(kernel);
@@ -25,10 +29,14 @@ export function registerAllHostApis(kernel: Kernel): void {
   registerNotificationApi(kernel);
   registerMonitorApi(kernel);
   registerSettingsApi(kernel);
+  registerBackupApi(kernel);
+  registerPermissionApi(kernel);
   registerNetworkApi(kernel);
   registerRegistryApi(kernel);
   registerDialogApi(kernel);
   registerInstallApi(kernel);
   registerClipboardApi(kernel);
   registerAudioApi(kernel);
+  registerDateApi(kernel);
+  registerTextApi(kernel);
 }

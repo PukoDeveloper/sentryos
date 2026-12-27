@@ -35,6 +35,7 @@ export interface SystemAlertOptions {
   detail?: string;
   /** 覆寫預設等級 */
   level?: AlertLevel;
+  action?: { label: string; run: () => boolean; failure: string };
 }
 
 interface AlertPreset {
@@ -150,6 +151,23 @@ class SystemAlert {
     btnEl.className = 'system-alert-btn';
     btnEl.textContent = this.t('alert.btn.ok');
     dialog.appendChild(btnEl);
+    if (options.action) {
+      const action = options.action;
+      const actionEl = document.createElement('button');
+      actionEl.type = 'button';
+      actionEl.className = 'system-alert-btn';
+      actionEl.textContent = action.label;
+      actionEl.addEventListener('click', () => {
+        try {
+          if (action.run()) dismiss();
+          else bodyEl.textContent = `${body}\n${action.failure}`;
+        } catch (error) {
+          console.error('[SystemAlert] Action failed:', error);
+          bodyEl.textContent = `${body}\n${action.failure}`;
+        }
+      });
+      dialog.appendChild(actionEl);
+    }
 
     backdrop.appendChild(dialog);
     this.container.appendChild(backdrop);

@@ -75,7 +75,7 @@ bootstrapSystem
 ### 執行期載入（由其他程序呼叫）
 
 ```
-consoleApp → OS.loadLibrary('stdlib/Math Utils')
+consoleApp → OS.env.loadLibrary('stdlib/Math Utils')
   → EnvironmentManager.getLibraryCode(libraryId)
   → ScriptRuntime.evaluateInContext(pid, code)     在呼叫者的 Context 中執行
     → 程式庫的全域物件（MathUtils 等）與 __commands 載入到呼叫者 Context
@@ -90,7 +90,7 @@ Console 使用者輸入 "factorial 5"（未識別的命令）
   → OS.resolveCommand('factorial')
     → EnvironmentManager.getCommand('factorial')
     → 回傳 { name, libraryId: 'stdlib/Math Utils', description, usage }
-  → OS.loadLibrary('stdlib/Math Utils')
+  → OS.env.loadLibrary('stdlib/Math Utils')
     → ScriptRuntime.evaluateInContext(pid, code)
     → MathUtils、__commands 載入成功
   → globalThis.__commands['factorial'](['5'])

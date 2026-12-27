@@ -9,6 +9,7 @@ import type { AuthProvider } from '../auth/AuthProvider';
 export interface LockScreenResult {
   username: string;
   userkey: string;
+  subject?: string;
 }
 
 const DEFAULT_USERNAME = 'User';
@@ -58,10 +59,10 @@ export class LockScreen {
    * with a default anonymous user so the boot sequence can continue.
    */
   show(authProvider: AuthProvider): Promise<LockScreenResult> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const root = getAppDiv();
       if (!root) {
-        resolve({ username: DEFAULT_USERNAME, userkey: `local_${DEFAULT_USERNAME}` });
+        reject(new Error('Cannot display the lock screen because the application root is unavailable.'));
         return;
       }
 
@@ -232,15 +233,15 @@ export class LockScreen {
         boxSizing: 'border-box',
       });
 
-      // ── Dev-mode warning ─────────────────────────────────────
-      const devWarning = document.createElement('div');
-      devWarning.textContent = '⚠ Development mode: default password is 0000';
-      Object.assign(devWarning.style, {
+      // ── Authentication configuration status ──────────────────
+      const authStatus = document.createElement('div');
+      authStatus.textContent = 'Authentication is not configured. Set an HTTPS AUTH_ENDPOINT in public/auth.config.json.';
+      Object.assign(authStatus.style, {
         fontSize: '12px',
         color: '#f0c060',
         textAlign: 'center',
         userSelect: 'none',
-        display: authProvider.isLocalMode ? '' : 'none',
+        display: authProvider.isConfigured ? 'none' : '',
       });
 
       // ── Error message ────────────────────────────────────────
@@ -259,6 +260,7 @@ export class LockScreen {
       loginBtn.type = 'button';
       loginBtn.textContent = 'Login';
       loginBtn.tabIndex = 4;
+      loginBtn.disabled = !authProvider.isConfigured;
       Object.assign(loginBtn.style, {
         padding: '10px',
         width: '100%',
@@ -271,6 +273,10 @@ export class LockScreen {
         fontFamily: 'inherit',
         fontWeight: '500',
       });
+      if (!authProvider.isConfigured) {
+        loginBtn.style.opacity = '0.5';
+        loginBtn.style.cursor = 'not-allowed';
+      }
 
       // ── Lockout helpers ──────────────────────────────────────
       const setInputsDisabled = (disabled: boolean) => {
@@ -328,7 +334,13 @@ export class LockScreen {
         loginBtn.style.opacity = '0.65';
         errorMsg.style.visibility = 'hidden';
 
-        const result = await authProvider.authenticate(username, password);
+        let result;
+        try {
+          result = await authProvider.authenticate(username, password);
+        } catch (error) {
+          result = { success: false as const, error: 'NetworkError' as const };
+          console.error('[Auth] Authentication request failed', error);
+        }
 
         loading = false;
         loginBtn.disabled = false;
@@ -341,19 +353,27 @@ export class LockScreen {
           sessionStorage.removeItem(SESSION_KEY_FAIL_COUNT);
           sessionStorage.removeItem(SESSION_KEY_LOCKOUT_UNTIL);
           this.dismiss();
-          resolve({ username: result.data.username, userkey: result.data.userKey });
+          resolve({ username: result.data.username, userkey: result.data.userKey, subject: result.data.subject });
         } else {
-          failCount += 1;
-          sessionStorage.setItem(SESSION_KEY_FAIL_COUNT, String(failCount));
-          const lockout = getLockoutSeconds(failCount);
           passwordInput.value = '';
-          if (lockout > 0) {
-            startLockout(lockout);
-          } else {
+          if (result.error === 'InvalidCredentials') {
+            failCount += 1;
+            sessionStorage.setItem(SESSION_KEY_FAIL_COUNT, String(failCount));
+            const lockout = getLockoutSeconds(failCount);
+            if (lockout > 0) {
+              startLockout(lockout);
+              return;
+            }
             errorMsg.textContent = 'Invalid credentials. Please try again.';
-            errorMsg.style.visibility = 'visible';
-            passwordInput.focus();
+          } else {
+            errorMsg.textContent = result.error === 'ConfigError'
+              ? 'Authentication is not configured. Set an HTTPS AUTH_ENDPOINT in public/auth.config.json.'
+              : result.error === 'NetworkError'
+                ? 'Unable to reach the authentication service. Please try again.'
+                : 'The authentication service returned an invalid response.';
           }
+          errorMsg.style.visibility = 'visible';
+          passwordInput.focus();
         }
       };
 
@@ -365,7 +385,7 @@ export class LockScreen {
       // ── Assemble ─────────────────────────────────────────────
       card.appendChild(usernameRow);
       card.appendChild(passwordInput);
-      card.appendChild(devWarning);
+      card.appendChild(authStatus);
       card.appendChild(errorMsg);
       card.appendChild(loginBtn);
 

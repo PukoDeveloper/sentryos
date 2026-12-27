@@ -2,12 +2,18 @@ import type { Application } from './ApplicationManager';
 import type { Result } from '../kernel/types';
 import type { AppType } from '../kernel/constants';
 import { OS_VERSION } from '../kernel/constants';
+import { verifyCoreApplication, verifyCoreManifest } from './CoreTrust';
+import { isOptionalPermission } from '../permissions/optionalPermissions';
 
 type ApplicationCatalogError = 'ManifestNotFound' | 'InvalidManifest' | 'LoadFailed';
 
 type ApplicationCatalogResult<TData> = Result<TData, ApplicationCatalogError> & {
     success: boolean;
     error?: ApplicationCatalogError;
+};
+
+type RemoteCatalogOptions = {
+    allowCrossOrigin?: boolean;
 };
 
 /** OS 版本不相容而被略過的應用程式資訊 */
@@ -54,12 +60,15 @@ type AppEntryManifest = {
     type?: AppType;
     icon?: string;
     permissions?: string[];
+    optionalPermissions?: string[];
     maxInstances?: number;
     autoStart?: boolean;
     hidden?: boolean;
     /** 執行此應用程式所使用的 Runtime 引擎識別字串（例如 'quickjs'）。
      *  省略時預設使用 'quickjs'。 */
     engine?: string;
+    entryFormat?: 'text' | 'binary';
+    libraryVariants?: Record<string, string>;
     /** Library 可在 manifest 中靜態宣告命令，開機時直接註冊。 */
     commands?: ManifestCommand[];
     /** 相容的作業系統版本範圍。min 為最低需求版本；max 為最高支援版本。
@@ -77,6 +86,7 @@ type LegacyManifest = {
     icon?: string;
     type?: AppType;
     permissions?: string[];
+    optionalPermissions?: string[];
     maxInstances?: number;
     /** 相容的作業系統版本範圍。min 為最低需求版本；max 為最高支援版本。 */
     osVersion?: { min?: string; max?: string };
@@ -98,8 +108,19 @@ type RegisteredApplication = Application & {
     /** 執行此應用程式所使用的 Runtime 引擎識別字串（例如 'quickjs'）。
      *  省略時預設使用 'quickjs'。 */
     engine?: string;
+    entryFormat?: 'text' | 'binary';
+    libraryVariants?: Record<string, string>;
     /** manifest 中靜態宣告的命令 */
     commands?: ManifestCommand[];
+    /** Verified source captured from a built-in core package, never supplied by a manifest. */
+    verifiedCoreSource?: string;
+    coreConsentExempt?: boolean;
+    manifestUrl?: string;
+    manifestResolvedUrl?: string;
+    /** Development-only snapshot used to detect manifest changes before hot reload. */
+    developmentManifestSnapshot?: string;
+    /** Snapshot of a locally installed package; only populated by the system installer. */
+    localFiles?: Readonly<Record<string, string>>;
 };
 
 // ── Catalog Loader ──────────────────────────────────────────
@@ -124,20 +145,24 @@ async function loadApplicationCatalog(): Promise<ApplicationCatalogResult<Catalo
                 if (!manifestResponse.ok) {
                     throw new Error(`Manifest not found: ${manifestPath}`);
                 }
-                const raw = await manifestResponse.json();
+                const bytes = new Uint8Array(await manifestResponse.arrayBuffer());
+                const manifestText = new TextDecoder().decode(bytes);
+                const raw = JSON.parse(manifestText);
                 const basePath = manifestPath.slice(0, manifestPath.lastIndexOf('/'));
-                return { raw, basePath };
+                const trustedManifest = await verifyCoreManifest(manifestPath, manifestResponse, bytes);
+                return { raw, basePath, manifestPath, manifestResolvedUrl: manifestResponse.url || manifestPath, trustedManifest, manifestText };
             })
         );
 
         const applications: RegisteredApplication[] = [];
         const rejected: OsRejectedApp[] = [];
+        const checks: Promise<void>[] = [];
         for (const result of results) {
             if (result.status === 'rejected') {
                 console.warn('[ApplicationCatalog]', result.reason);
                 continue;
             }
-            const { raw, basePath } = result.value;
+            const { raw, basePath, manifestPath, manifestResolvedUrl, trustedManifest, manifestText } = result.value;
             if (isPackageManifest(raw)) {
                 const pkg = raw as PackageManifest;
                 for (const app of pkg.apps) {
@@ -150,7 +175,12 @@ async function loadApplicationCatalog(): Promise<ApplicationCatalogResult<Catalo
                         rejected.push({ name: app.name, packageName: pkg.name, reason: compat, requiredRange: app.osVersion ?? {} });
                         continue;
                     }
-                    applications.push(toRegisteredApp(pkg, app, basePath));
+                    const registered = toRegisteredApp(pkg, app, basePath);
+                    registered.manifestUrl = manifestPath;
+                    registered.manifestResolvedUrl = manifestResolvedUrl;
+                    if (import.meta.env.DEV) registered.developmentManifestSnapshot = manifestText;
+                    applications.push(registered);
+                    if (trustedManifest) checks.push(verifyCoreApplication(registered, manifestPath));
                 }
             } else if (isLegacyManifest(raw)) {
                 const legacy = raw as LegacyManifest;
@@ -158,13 +188,18 @@ async function loadApplicationCatalog(): Promise<ApplicationCatalogResult<Catalo
                 if (compat !== 'compatible') {
                     rejected.push({ name: legacy.name, packageName: legacy.name, reason: compat, requiredRange: legacy.osVersion ?? {} });
                 } else {
-                    applications.push(legacyToRegisteredApp(legacy, basePath));
+                    const registered = legacyToRegisteredApp(legacy, basePath);
+                    registered.manifestUrl = manifestPath;
+                    registered.manifestResolvedUrl = manifestResolvedUrl;
+                    if (import.meta.env.DEV) registered.developmentManifestSnapshot = manifestText;
+                    applications.push(registered);
                 }
             } else {
                 console.warn('[ApplicationCatalog] Unknown manifest format in:', basePath);
             }
         }
 
+        await Promise.all(checks);
         return { success: true, data: { apps: applications, rejected } };
     } catch {
         return { success: false, error: 'LoadFailed' };
@@ -234,7 +269,14 @@ function isLegacyManifest(raw: unknown): raw is LegacyManifest {
         && obj.name.length > 0
         && typeof obj.version === 'string'
         && typeof obj.main === 'string'
-        && obj.main.length > 0;
+        && obj.main.length > 0
+        && (obj.permissions === undefined || (Array.isArray(obj.permissions)
+            && obj.permissions.every(permission => typeof permission === 'string' && permission.length > 0)))
+        && validOptionalPermissions(obj.optionalPermissions);
+}
+
+function validOptionalPermissions(value: unknown): boolean {
+    return value === undefined || (Array.isArray(value) && value.length <= 64 && value.every(isOptionalPermission));
 }
 
 function isValidAppEntry(entry: AppEntryManifest): boolean {
@@ -244,7 +286,18 @@ function isValidAppEntry(entry: AppEntryManifest): boolean {
         && entry.name.length > 0
         && typeof entry.main === 'string'
         && entry.main.length > 0
-        && (entry.permissions === undefined || Array.isArray(entry.permissions));
+        && (entry.permissions === undefined || (Array.isArray(entry.permissions)
+            && entry.permissions.every(permission => typeof permission === 'string' && permission.length > 0)))
+        && validOptionalPermissions(entry.optionalPermissions)
+        && (entry.entryFormat === undefined || entry.entryFormat === 'text' || entry.entryFormat === 'binary')
+        && (entry.libraryVariants === undefined || (
+            entry.type === 'Library'
+            && typeof entry.libraryVariants === 'object'
+            && entry.libraryVariants !== null
+            && !Array.isArray(entry.libraryVariants)
+            && Object.entries(entry.libraryVariants).every(([engine, path]) =>
+                engine.length > 0 && engine !== (entry.engine ?? 'quickjs') && typeof path === 'string' && path.length > 0)
+        ));
 }
 
 function defaultAutoStart(type: AppType): boolean {
@@ -270,6 +323,7 @@ function toRegisteredApp(pkg: PackageManifest, entry: AppEntryManifest, basePath
         name: entry.name,
         version: entry.version ?? pkg.version ?? '1.0.0',
         permissions: entry.permissions ?? [],
+        optionalPermissions: entry.optionalPermissions ?? [],
         maxInstances: entry.maxInstances,
         packageName: pkg.name,
         manifestId: entry.id,
@@ -282,6 +336,10 @@ function toRegisteredApp(pkg: PackageManifest, entry: AppEntryManifest, basePath
         autoStart: entry.autoStart ?? defaultAutoStart(runtimeType),
         hidden: entry.hidden === true,
         engine: entry.engine,
+        entryFormat: entry.entryFormat,
+        libraryVariants: entry.libraryVariants && Object.fromEntries(
+            Object.entries(entry.libraryVariants).map(([engine, path]) => [engine, `${basePath}/${path}`])
+        ),
         commands: entry.commands,
     };
 }
@@ -292,6 +350,7 @@ function legacyToRegisteredApp(manifest: LegacyManifest, basePath: string): Regi
         name: manifest.name,
         version: manifest.version,
         permissions: manifest.permissions ?? [],
+        optionalPermissions: manifest.optionalPermissions ?? [],
         maxInstances: manifest.maxInstances,
         packageName: manifest.name,
         description: manifest.description,
@@ -321,7 +380,7 @@ export type {
  * 每個 URL 應直接指向 manifest.json（PackageManifest 或 LegacyManifest 格式）。
  * 個別失敗不影響其他項目。
  */
-async function loadRemoteApplicationCatalog(manifestUrls: string[]): Promise<ApplicationCatalogResult<CatalogData>> {
+async function loadRemoteApplicationCatalog(manifestUrls: string[], options: RemoteCatalogOptions = {}): Promise<ApplicationCatalogResult<CatalogData>> {
     if (manifestUrls.length === 0) {
         return { success: true, data: { apps: [], rejected: [] } };
     }
@@ -329,14 +388,14 @@ async function loadRemoteApplicationCatalog(manifestUrls: string[]): Promise<App
     try {
         const results = await Promise.allSettled(
             manifestUrls.map(async (url) => {
-                const response = await fetch(url);
+                const response = await fetch(url, options.allowCrossOrigin ? { mode: 'cors' } : undefined);
                 if (!response.ok) {
                     throw new Error(`Remote manifest fetch failed (HTTP ${response.status}): ${url}`);
                 }
                 const raw = await response.json();
                 const slashIndex = url.lastIndexOf('/');
                 const basePath = slashIndex !== -1 ? url.slice(0, slashIndex) : url;
-                return { raw, basePath };
+                return { raw, basePath, manifestUrl: url, manifestResolvedUrl: response.url || url };
             })
         );
 
@@ -347,7 +406,7 @@ async function loadRemoteApplicationCatalog(manifestUrls: string[]): Promise<App
                 console.warn('[ApplicationCatalog] Remote manifest load failed:', result.reason);
                 continue;
             }
-            const { raw, basePath } = result.value;
+            const { raw, basePath, manifestUrl, manifestResolvedUrl } = result.value;
             if (isPackageManifest(raw)) {
                 const pkg = raw as PackageManifest;
                 for (const app of pkg.apps) {
@@ -360,7 +419,10 @@ async function loadRemoteApplicationCatalog(manifestUrls: string[]): Promise<App
                         rejected.push({ name: app.name, packageName: pkg.name, reason: compat, requiredRange: app.osVersion ?? {} });
                         continue;
                     }
-                    applications.push(toRegisteredApp(pkg, app, basePath));
+                    const registered = toRegisteredApp(pkg, app, basePath);
+                    registered.manifestUrl = manifestUrl;
+                    registered.manifestResolvedUrl = manifestResolvedUrl;
+                    applications.push(registered);
                 }
             } else if (isLegacyManifest(raw)) {
                 const legacy = raw as LegacyManifest;
@@ -368,7 +430,10 @@ async function loadRemoteApplicationCatalog(manifestUrls: string[]): Promise<App
                 if (compat !== 'compatible') {
                     rejected.push({ name: legacy.name, packageName: legacy.name, reason: compat, requiredRange: legacy.osVersion ?? {} });
                 } else {
-                    applications.push(legacyToRegisteredApp(legacy, basePath));
+                    const registered = legacyToRegisteredApp(legacy, basePath);
+                    registered.manifestUrl = manifestUrl;
+                    registered.manifestResolvedUrl = manifestResolvedUrl;
+                    applications.push(registered);
                 }
             } else {
                 console.warn('[ApplicationCatalog] Unknown remote manifest format at:', basePath);

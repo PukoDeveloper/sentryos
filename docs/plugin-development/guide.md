@@ -2,6 +2,8 @@
 
 本文件說明如何開發 SentryOS 插件。插件可以擴充系統功能，包括：新增 Host API、註冊自訂 Runtime 引擎、擴充 UI 元件、監聽系統事件等。
 
+> 插件是受部署者信任的主機 JavaScript，不在 App 的 QuickJS 沙箱中。模組匯入時即可能執行程式碼；`permissions` 只限制使用相關系統 API 時的授權，無法限制插件直接使用瀏覽器主機能力。只載入可信來源。QuickJS 是原生支援的執行期；Lua、RISC-V 等插件屬實驗性擴充，需另行安裝。
+
 ---
 
 ## 快速開始
@@ -39,7 +41,7 @@ export default {
 ]
 ```
 
-系統開機時會自動按順序載入所有插件。
+系統開機時並行載入插件模組，再按依賴順序呼叫 `setup()`；載入失敗會記錄在開機日誌。
 
 ---
 
@@ -277,17 +279,17 @@ function setup(context) {
         },
         execute(vm, code, timeoutMs) {
             // 在沙箱中執行程式碼
-            return vm.doString(code);
+            return vm.doStringSync(code);
         },
         destroy(vm) {
             // 釋放 VM 資源
             vm.close();
         },
-        callHandler(vm, handlerName, arg) {
+        callHandler(vm, handlerName, ...args) {
             // 直接呼叫沙箱中的全域函式（用於事件派發）
             // 系統會透過此方法觸發 onWindowEvent、onConsoleInput 等回呼
             const fn = vm.global.get(handlerName);
-            if (typeof fn === 'function') return fn(arg);
+            if (typeof fn === 'function') return fn(...args);
         },
     });
     context.registerRuntime('lua', runtime);
@@ -303,13 +305,15 @@ interface RuntimeAdapter {
     execute(sandbox: unknown, code: string, timeoutMs?: number): unknown;
     destroy(sandbox: unknown): void;
     /** 直接呼叫沙箱中的全域函式（用於事件派發） */
-    callHandler(sandbox: unknown, handlerName: string, arg: unknown): unknown;
+    callHandler(sandbox: unknown, handlerName: string, ...args: unknown[]): unknown;
 }
 ```
 
 `callHandler` 是必要方法。當系統需要派發事件（如 `onWindowEvent`、`onConsoleInput`）時，
 AdapterRuntime 透過此方法直接呼叫沙箱中的全域函式，
 而非產生語言特定的程式碼字串。若函式不存在，應靜默回傳 `undefined`。
+
+這五個方法均為同步契約：沙箱建立與 API 注入失敗會回傳 `RuntimeError`，並銷毀已建立的沙箱；`destroy` 應釋放引擎資源。Host API 可回傳 Promise，適配器必須依語言實作非同步結果轉換，不應假設 JavaScript Promise 能直接在其他語言中使用。Adapter 不自動提供 QuickJS 的時間／記憶體限制，也不自動支援暫停；需要這些能力的引擎必須自行實作並驗證。可用 `src/runtime/AdapterRuntime.test.ts` 執行共用 API、事件、IPC 與初始化失敗的契約測試，實際插件仍需自己的整合測試。
 
 #### 方式 B：繼承 BaseRuntime（進階）
 
@@ -345,6 +349,21 @@ function setup(context) {
         }
 
         evaluateInContext(pid, code) { /* 類似 execute 但不重新注入 API */ }
+
+        invokeHandler(pid, name, ...args) {
+            const vm = this.#sandboxes.get(pid);
+            if (!vm) return { success: false, error: 'ProcessNotFound' };
+            try {
+                return { success: true, data: this.normalizeReturnValue(vm.callGlobal(name, ...args)) };
+            } catch (err) {
+                return { success: false, error: 'RuntimeError', data: String(err) };
+            }
+        }
+
+        getMemoryUsage() {
+            return { engineName: 'my-engine', activeProcesses: this.#sandboxes.size,
+                totalModuleCacheEntries: 0, totalTimers: 0, engineMemory: {}, estimatedBytes: 0 };
+        }
 
         destroyProcessRuntime(pid) {
             const vm = this.#sandboxes.get(pid);
@@ -385,13 +404,13 @@ function setup(context) {
 | `unsubscribeProcessEvent(pid, appId, event)` | 取消程序事件訂閱 |
 | `pushMessage(from, to, channel, payload)` | 推送 IPC 訊息 |
 | `readInbox(pid)` | 讀取並清空程序收件箱 |
-| `invokeHandler(pid, name, arg)` | 事件派發核心（可覆寫） |
+| `invokeHandler(pid, name, ...args)` | 事件派發核心（各引擎必須實作） |
 
 **兩種方式的對比：**
 
 | | Adapter 模式 | 繼承 BaseRuntime |
 |---|---|---|
-| 複雜度 | 低（5 個方法） | 高（4 個抽象方法 + invokeHandler + 狀態管理） |
+| 複雜度 | 低（5 個方法） | 高（抽象方法 + invokeHandler + 狀態管理） |
 | 彈性 | 標準流程 | 完全自訂 |
 | 適用場景 | 一般語言引擎 | 需要自訂 IPC、module loader 等 |
 | 事件/IPC | 自動處理 | 需自行管理清理 |
@@ -505,33 +524,37 @@ const prime = OS.math.isPrime(17);     // true
 
 ```javascript
 // /plugins/lua-runtime.js
-import { LuaFactory } from 'wasmoon';
+import { LuaFactory, LuaEngine } from 'wasmoon';
 
 let factory;
 
 async function setup(context) {
-    factory = await new LuaFactory();
+    factory = await new LuaFactory().getLuaModule();
 
     const runtime = context.createRuntime({
         createSandbox(pid) {
-            return factory.createEngine();
+            return new LuaEngine(factory);
         },
         injectGlobals(lua, apiSurface) {
             // 將整個 OS API 表面注入 Lua 全域空間
-            for (const [ns, methods] of Object.entries(apiSurface)) {
-                lua.global.set(ns, methods);
-            }
+            lua.global.set('OS', apiSurface);
         },
         execute(lua, code, timeoutMs) {
-            return lua.doString(code);
+            return lua.doStringSync(code);
         },
         destroy(lua) {
             lua.global.close();
         },
-        callHandler(lua, handlerName, arg) {
-            // 直接呼叫 Lua 全域函式（用於事件派發）
-            const fn = lua.global.get(handlerName);
-            if (typeof fn === 'function') return fn(arg);
+        callHandler(lua, handlerName, ...args) {
+            lua.global.set('__handler_name', handlerName);
+            lua.global.set('__handler_arg1', args[0]);
+            lua.global.set('__handler_arg2', args[1]);
+            return lua.doStringSync(`
+              local handler = _G[__handler_name]
+              if type(handler) == "function" then
+                return handler(__handler_arg1, __handler_arg2)
+              end
+            `);
         },
     });
 

@@ -8,10 +8,21 @@ on:
         description: '版本標籤（例如 v1.0.0），留空則使用 commit SHA'
         required: false
         default: ''
+      plugin_artifact_run:
+        description: '選填：本儲存庫中受信任的實驗性插件 artifact 所屬 Actions run ID'
+        required: false
+        default: ''
   # 每次推送到 main 也自動執行（可移除此區塊若只需手動觸發）
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   build:
@@ -33,13 +44,55 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Report optional experimental runtime plugins
+        run: |
+          for plugin in lua-runtime.js riscv-runtime.js; do
+            if [ -f "public/plugins/$plugin" ]; then
+              echo "Experimental runtime plugin available: $plugin"
+            else
+              echo "::notice::Experimental runtime plugin $plugin is not installed; its integration test will be skipped."
+            fi
+          done
+
+      - name: Test
+        run: npm test
+
+      - name: Test experimental plugin artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.plugin_artifact_run != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLUGIN_RUN: ${{ inputs.plugin_artifact_run }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ ! "$PLUGIN_RUN" =~ ^[0-9]+$ ]]; then
+            echo "Plugin artifact run ID must be numeric" >&2
+            exit 1
+          fi
+          mkdir -p public/plugins
+          gh run download "$PLUGIN_RUN" --name sentryos-experimental-plugins --dir public/plugins
+          test -f public/plugins/lua-runtime.js
+          test -f public/plugins/riscv-runtime.js
+          npx vitest run src/runtime/LuaRuntime.test.js src/runtime/LuaStdlib.test.js src/runtime/RiscvRuntime.test.js
+
+      - name: Install Chromium for browser tests
+        run: npx playwright install --with-deps chromium
+
+      - name: Browser tests
+        run: npm run test:e2e
+
       - name: Determine artifact name
         id: artifact_name
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
+          VERSION="$VERSION_INPUT"
           if [ -z "$VERSION" ]; then
             VERSION="${{ github.sha }}"
             VERSION="${VERSION:0:7}"
+          fi
+          if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+            echo "Invalid artifact version label" >&2
+            exit 1
           fi
           echo "name=sentryos-dist-${VERSION}" >> "$GITHUB_OUTPUT"
 

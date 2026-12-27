@@ -1,0 +1,5 @@
+/lib/
+/src-gen/
+/esbuild.mjs
+/gen-esbuild.browser.mjs
+/dist-plugin/

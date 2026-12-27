@@ -14,9 +14,9 @@ Host API 是沙箱應用程式透過 `OS` 全域物件存取的系統功能。�
 
 | 模組 | 命名空間 | 說明 |
 |------|---------|------|
-| Process | `OS.process` | 程序資訊、生命週期、子程序管理 |
-| Event | `OS.event` | 事件訂閱/發射 |
-| IPC | `OS.ipc` | 程序間通訊 |
+| Process | `OS.pid`, `OS.spawnChild` 等 | 程序資訊、生命週期、子程序管理 |
+| Event | `OS.subscribe`, `OS.emit` 等 | 事件訂閱/發射 |
+| IPC | `OS.sendToChild`, `OS.receive` 等 | 程序間通訊 |
 | Service | `OS.service` | 服務健康狀態（僅 Service 類型） |
 
 ### Host API（`src/api/` 模組註冊）
@@ -25,6 +25,8 @@ Host API 是沙箱應用程式透過 `OS` 全域物件存取的系統功能。�
 |------|---------|------|------|
 | UI | `OS.ui` | `uiApi.ts` | 視窗建立、UI tree 操作、ContextMenu |
 | System | `OS.system` | `systemApi.ts` | 程序終止 |
+| Date | `OS.date` | `dateApi.ts` | 跨語言日期轉換及運算 |
+| Text | `OS.text` | `textApi.ts` | Unicode 大小寫轉換 |
 | Storage | `OS.storage` | `storageApi.ts` | 檔案系統操作 |
 | Env | `OS.env` | `envApi.ts` | 環境變數、程式庫、命令註冊 |
 | Console | `OS.console` | `consoleApi.ts` | 主控台輸出/輸入、ANSI 色彩 |
@@ -35,12 +37,15 @@ Host API 是沙箱應用程式透過 `OS` 全域物件存取的系統功能。�
 | Network | `OS.network` | `networkApi.ts` | HTTP 請求、允許清單管理 |
 | Registry | `OS.registry` | `registryApi.ts` | 系統角色註冊表、檔案類型關聯 |
 | Dialog | `OS.dialog` | `dialogApi.ts` | 檔案選擇對話框 |
+| Permissions | `OS.permissions` | `permissionApi.ts` | 查詢及申請目前程序的可選權限 |
 
 ---
 
 ## 共用回傳格式
 
-所有 API 皆回傳統一的 Result 物件：
+大部分操作回傳 Result 物件；程序屬性、`status()`、`receive()`、
+UI 節點建構器和 console 色彩工具則回傳原始值。`spawnChild()` 非同步回傳
+`{ success, pid?, error? }`：
 
 ```typescript
 interface Result {
@@ -54,7 +59,44 @@ interface Result {
 
 ---
 
-## Process API（`OS.process`）
+## 執行時權限
+
+在 manifest 的 App 項目中宣告 `"optionalPermissions": ["clipboard.read"]`。
+它不會在啟動時授權；需要時才呼叫：
+
+```javascript
+async function readClipboard() {
+  try {
+    var result = await OS.permissions.request('clipboard.read');
+    if (!result.success) {
+      return { success: false, error: result.error };
+    }
+    if (!result.data.granted) {
+      // 使用者拒絕；App 可繼續提供不需要此權限的功能。
+      return { success: false, error: 'UserDeclined' };
+    }
+    return OS.clipboard.read();
+  } catch (error) {
+    return { success: false, error: String(error) };
+  }
+}
+```
+
+`OS.permissions.has(permission)` 同步回傳 `{ success, data: { granted } }`。
+`request()` 非同步回傳相同格式；已持有的權限不再提示。拒絕以
+`success: true, data.granted: false` 表示，不會關閉 App，也不會永久記住，
+以後可以重新申請。允許僅授予目前程序；其他程序與重啟後均不繼承。
+只可申請 manifest 已列出的權限識別字，不能申請萬用字元；
+權限前綴仍涵蓋下層範圍，使用者應審查具體範圍，並可拒絕。
+未宣告、格式錯誤、重複申請、程序停止或暫停、介面不可用等分別以
+`PermissionNotDeclared`、`InvalidPermission`、`RequestPending`、
+`ProcessNotRunning`、`ConsentUnavailable` 等錯誤回傳；佇列滿時為 `TooManyRequests`。
+允許後仍可能受到各 API 的其他限制，呼叫者應檢查其結果。
+QuickJS 支援 Promise；其他語言插件的非同步呼叫能力取決於該插件。
+
+---
+
+## Process API（平面 `OS` 成員）
 
 內建 API，所有程序自動可用。
 
@@ -63,7 +105,7 @@ interface Result {
 當前程序的 PID。
 
 ```javascript
-var myPid = OS.process.pid;
+var myPid = OS.pid;
 ```
 
 ### appDefId
@@ -82,21 +124,30 @@ var myPid = OS.process.pid;
 
 父程序 PID（若無則為 `null`）。
 
+### array()
+
+建立空陣列。Lua 可使用 `OS.array()` 表示空陣列，避免空表 `{}` 被轉成物件。
+
+### objectKeys(value)
+
+回傳物件自身可列舉的鍵。Lua runtime 使用此 API 讓 `pairs()` 也能迭代來自 host 的物件。
+
 ### status()
 
 取得當前程序狀態。
 
 ```javascript
-var s = OS.process.status(); // 'running' | 'stopped' | 'suspended'
+var s = OS.status(); // 'running' | 'stopped' | 'suspended'
 ```
 
 ### spawnChild(appDefId?, type?)
 
-建立子程序。
+非同步啟動子程序；成功後回傳 PID，失敗回傳錯誤。需要對目標 App 的啟動權限。
 
 ```javascript
-var child = OS.process.spawnChild(undefined, 'Service');
-// { success: true, pid: 42 }
+OS.spawnChild(undefined, 'Service').then(function(child) {
+  if (child.success) OS.sendToChild(child.pid, { command: 'start' });
+});
 ```
 
 ### terminateSelf()
@@ -107,13 +158,17 @@ var child = OS.process.spawnChild(undefined, 'Service');
 
 終止指定程序。需要 `process.terminate` 權限。
 
+### suspendProcess(targetPid) / resumeProcess(targetPid)
+
+暫停或恢復指定程序，分別需要 `process.suspend` 和 `process.resume`。不支援自我暫停；正在執行回呼的目標會回傳 `ProcessBusy`，可稍後重試。不支援暫停的執行期回傳 `SuspendUnsupported`。暫停父程序不會自動暫停子程序。
+
 ### listProcesses()
 
 列出所有程序。需要 `process.list` 權限。
 
 ---
 
-## Event API（`OS.event`）
+## Event API（平面 `OS` 成員）
 
 內建 API，所有程序自動可用。
 
@@ -122,10 +177,10 @@ var child = OS.process.spawnChild(undefined, 'Service');
 訂閱事件。需要 `event.subscribe.<eventName>` 權限。
 
 ```javascript
-OS.event.subscribe('process.started');
+OS.subscribe('process.started');
 ```
 
-訂閱後，事件資料透過 `OS.ipc.receive()` 的訊息佇列接收。
+訂閱後，事件資料透過 `OS.receive()` 的訊息佇列及 `onEvent(channel, payload)` 回呼接收。
 
 ### unsubscribe(eventName)
 
@@ -136,12 +191,12 @@ OS.event.subscribe('process.started');
 發射事件。需要 `event.emit.<eventName>` 權限。
 
 ```javascript
-OS.event.emit('my-service.ready', { version: '1.0' });
+OS.emit('my-service.ready', { version: '1.0' });
 ```
 
 ---
 
-## IPC API（`OS.ipc`）
+## IPC API（平面 `OS` 成員）
 
 內建 API，所有程序自動可用。
 
@@ -150,7 +205,7 @@ OS.event.emit('my-service.ready', { version: '1.0' });
 發送訊息給父程序。需要 `process.ipc.send-parent` 權限。
 
 ```javascript
-OS.ipc.sendToParent({ status: 'done', result: 42 });
+OS.sendToParent({ status: 'done', result: 42 });
 ```
 
 ### sendToChild(childPid, payload)
@@ -158,7 +213,7 @@ OS.ipc.sendToParent({ status: 'done', result: 42 });
 發送訊息給子程序。需要 `process.ipc.send-child` 權限。
 
 ```javascript
-OS.ipc.sendToChild(childPid, { command: 'start' });
+OS.sendToChild(childPid, { command: 'start' });
 ```
 
 ### broadcastChildren(payload)
@@ -170,7 +225,7 @@ OS.ipc.sendToChild(childPid, { command: 'start' });
 讀取訊息佇列（IPC 訊息 + 事件訊息）。
 
 ```javascript
-var messages = OS.ipc.receive();
+var messages = OS.receive();
 messages.forEach(function(msg) {
   // msg: { fromPid, toPid, type: 'ipc'|'event', channel, payload, timestamp }
 });
@@ -246,6 +301,10 @@ OS.ui.initialize(windowId, [
 |------|------|------|
 | `preserveScroll` | `boolean` | 若為 `true`，重新初始化時保留捲動位置。適合頻繁 re-render 的場景 |
 
+具 ID 的元件依 ID 恢復；未指定 ID 的巢狀元件依其最近具 ID 的祖先及子節點位置
+盡力恢復，包括開放的 Shadow DOM；Web Components 完成非同步渲染後會再次恢復。
+若重繪會改變節點順序，請為捲動容器指定穩定且唯一的 ID。
+
 ```javascript
 // 保留捲動位置的重新渲染
 OS.ui.initialize(windowId, newTree, { preserveScroll: true });
@@ -274,6 +333,60 @@ OS.ui.update(windowId, 'btn', { style: { color: 'red' } });
 | `label` | `string` | checkbox 標籤 |
 | `color` | `string` | progress 色彩 |
 | `rows` | `number` | textarea 行數 |
+| `attributes` | `Record<string, string \| number \| boolean \| null>` | 原生元件屬性；`false` 或 `null` 移除屬性 |
+
+### native(component, options?)
+
+使用內建 Shoelace Web Components，與既有 builders 和插件元件並行。回傳可序列化的
+UI node，其他語言也可直接建立 `{ type: 'native', component, ... }` descriptor。
+
+```javascript
+OS.ui.initialize(windowId, [
+  OS.ui.native('card', { children: [
+    OS.ui.native('badge', { text: '範例', attributes: { slot: 'header', variant: 'primary' } }),
+    OS.ui.native('input', { id: 'name', attributes: { label: '名稱' }, events: ['sl-input'] }),
+    OS.ui.native('button', { id: 'save', text: '儲存', events: ['click'] })
+  ] })
+]);
+globalThis.onWindowEvent = function (event) {
+  if (event.controlId === 'name' && event.type === 'sl-input') {
+    OS.ui.update(windowId, 'save', { text: event.value || '儲存' });
+  }
+};
+```
+
+`options` 支援 `id`、`text`、`style`、`attributes`、`events`、`children`；
+`compat: true` 可將舊控制項的背景、邊框、文字顏色與內距樣式套用到元件內部；
+`attributes.slot` 指定 Shoelace slot，`children` 亦可使用舊 UI 節點。
+`attributes` 使用小寫 kebab-case 名稱，只接受字串、數字、布林值或 null。
+`true` 設置空的布林屬性，`false` 和 `null` 移除屬性；需字面值 `"false"` 時使用字串。
+`update` 可更新 `attributes`、`text`、`value`、`checked`、`style` 和 `children`，
+其中 `text` 或 `children` 會替換原有子節點。`append` 與 `remove` 同樣適用。
+完整重繪會重建控制項，因此應由應用程式保留表單值並在新 tree 中提供。
+
+可用元件名稱：`alert`、`animation`、`avatar`、`badge`、`breadcrumb`、
+`breadcrumb-item`、`button`、`button-group`、`card`、`carousel`、`carousel-item`、
+`checkbox`、`color-picker`、`details`、`divider`、`dropdown`、
+`format-bytes`、`format-date`、`format-number`、`icon`、`icon-button`、`image-comparer`、
+`input`、`menu`、`menu-item`、`menu-label`、`option`、`progress-bar`、`progress-ring`、
+`qr-code`、`radio`、`radio-button`、`radio-group`、`range`、`rating`、`relative-time`、
+`select`、`skeleton`、`spinner`、`split-panel`、`switch`、`tab`、`tab-group`、
+`tab-panel`、`tag`、`textarea`、`tooltip`、`tree`、`tree-item`、`visually-hidden`。
+元件會跟隨系統明暗主題，預設為暗色。
+
+`events` 支援 `click`、`dblclick`、`contextmenu`、`input`、`change`、`submit`、
+`focus`、`blur` 和 Shoelace 的 `sl-*`
+事件；必須提供 `id`。事件只派發給來源元件，`event.value` 提供表單值或勾選狀態；
+`submit` 對應 Enter 按鍵，輸入法組字期間不會提交。
+`event.detail` 僅包含可序列化的基本型別，若 detail 含帶 ID 的元件則提供對應
+`<欄位名>Id`。具體支援的事件、slots 與屬性依 Shoelace 元件定義而異。
+
+為維護沙箱邊界，屬性採[明確允許清單](../../src/window/nativeComponents.ts)，
+不支援任意 HTML、事件處理函式、URL 屬性、`sl-include`、直接剪貼簿元件、
+可能覆蓋其他視窗的 `dialog`／`drawer` 及 observer 等元件；不支援的名稱或屬性會拋出錯誤。`icon` 和 `icon-button`
+使用 Shoelace 內嵌 `system` 圖示庫，不從 CDN 載入預設圖示。若要載入外部資源，
+請使用受權限控管的系統 API。完整可執行範例見
+[`native-ui-demo.js`](../../public/apps/developer-tools/native-ui-demo.js)。
 
 ### remove(windowId, nodeId)
 
@@ -423,6 +536,40 @@ var result = OS.system.terminateProcess(42);
 // { success: true, data: 42 }
 ```
 
+### inspectLocalApplication(path) / requestLocalInstall(path) / requestLocalUninstall(appId)
+
+本機安裝 API 不需要 `process` gate；讀取來源時仍檢查呼叫程序的
+`file.read.user` 權限。`path` 必須是可讀取的 `user:` Studio 專案；支援 v1/v2/v3
+專案、單一 QuickJS App、文字檔及 `main.js` 入口。系統會顯示來源、應用 ID
+及權限，必須經使用者確認。更新限於相同專案來源和 App ID，並重新確認。
+已安裝版本是獨立快照，原始專案的後續修改不會直接生效。
+
+`OS.system.inspectLocalApplication(path)` 同步辨識目前儲存的專案並回傳
+`{ success: true, data: { projectId, packageName, version, description?, author?, app } }`；
+`app` 含 ID、名稱、類型及宣告權限，不含程式碼。讀取權限不足、來源不存在或
+格式不支援時回傳 `{ success: false, error }`。辨識不會安裝，也不保證之後
+安裝的來源未被修改；安裝時仍會重新讀取及要求使用者確認。
+
+```javascript
+var pending = OS.system.requestLocalInstall('user:sentryos-studio/projects/my-app.json');
+// 成功送出：{ success: true, data: { requestId } }
+if (!pending.success) throw new Error(pending.error);
+globalThis.onDialogResult = function(result) {
+  if (result.requestId !== pending.data.requestId) return;
+  // 成功：{ requestId, installed: true, appId, updated }
+  // 失敗或取消：{ requestId, installed: false, error }
+};
+```
+
+`OS.system.requestLocalUninstall(appId)` 只解除安裝本機快照，需使用者確認，
+不刪除原始專案或應用程式資料。其非同步回呼為
+`{ requestId, uninstalled: true, appId }` 或 `{ requestId, uninstalled: false, error }`。
+兩者在輸入無效時可能立即回傳 `{ success: false, error }`；
+非同步錯誤包括 `Cancelled`、`ApplicationRunning`、`ApplicationIdInUse`、
+`ConcurrentModification`、`PersistenceFailed` 和 `RollbackFailed`。
+更新及解除安裝時若應用程式仍在執行會被拒絕；成功後桌面清單立即更新並在重啟後保留。
+不支援的 manifest 功能會回傳 `UnsupportedApplication`；安裝成功不保證程式執行無誤。
+
 ---
 
 ## Storage API（`OS.storage`）
@@ -510,6 +657,8 @@ var result = OS.storage.storageUsage();
 
 列出所有檔案（可選指定 tier）。需要 `file.list-all` 權限。
 
+列舉權限不包含讀取、寫入或刪除權限；沒有該層的讀取權限時，列舉結果的 `data` 為 `null`。
+
 ```javascript
 var result = OS.storage.listAllFiles('app');
 ```
@@ -563,7 +712,7 @@ OS.env.setVariable('MY_VAR', 'hello');
 載入已快取的 Library 程式碼到當前程序。需要 `env.library.load` 權限。
 
 ```javascript
-var result = OS.env.loadLibrary('stdlib/MathUtils');
+var result = OS.env.loadLibrary('stdlib/Math Utils');
 // Library 的全域變數會注入到當前 context
 ```
 
@@ -573,8 +722,15 @@ var result = OS.env.loadLibrary('stdlib/MathUtils');
 
 ```javascript
 var result = OS.env.listLibraries();
-// { success: true, data: ['stdlib/MathUtils', 'stdlib/StringUtils'] }
+// { success: true, data: ['stdlib/Math Utils', 'stdlib/String Utils', ...] }
 ```
+
+內建 Math Utils、String Utils、DateTime、i18n 和 UI Utils 提供 QuickJS 與 Lua 版本。
+Lua 可用 `OS.env.loadLibrary('stdlib/Math Utils')` 載入全域 `MathUtils`，
+或以 `require('stdlib/Math Utils')` 取得模組；兩者都需要 `env.library.load` 權限。
+載入 i18n 也需要 `event.subscribe.language.changed`；若要讀取系統語系，另需 `env.read`。
+Lua 的 DateUtils 以 Unix 毫秒數表示日期；StringUtils 的反轉和截斷以 Unicode 字元處理，
+而非 JavaScript 的 UTF-16 code unit。
 
 ### registerCommand(name, description, usage?)
 
@@ -583,6 +739,29 @@ var result = OS.env.listLibraries();
 ```javascript
 OS.env.registerCommand('factorial', '計算階乘', 'factorial <n>');
 ```
+
+---
+
+## Date API（`OS.date`）
+
+`OS.date.now()` 回傳 Unix 毫秒數。以下方法回傳 `{ success, data?, error? }`，
+不需要額外權限；日期分量與日曆運算使用執行環境的本地時區：
+
+- `parseISO(text)`：解析日期字串，回傳毫秒數。
+- `parts(ms)`：回傳 `year`、`month`（1–12）、`day`、`hour`、`minute`、
+  `second`、`millisecond`、`weekday`（週日為 0）。
+- `startOf(ms, unit)`：`unit` 為 `year`、`month`、`day`、`hour` 或 `minute`。
+- `add(ms, amount, unit)`：`unit` 為 `ms`、`seconds`、`minutes`、`hours`、
+  `days`、`months` 或 `years`。
+
+無效參數回傳 `InvalidDate`、`InvalidAmount` 或 `InvalidUnit`。
+
+---
+
+## Text API（`OS.text`）
+
+`OS.text.upper(text)` 與 `OS.text.lower(text)` 回傳 Unicode 大小寫轉換後的字串，
+不需要額外權限；參數必須是字串。
 
 ---
 
@@ -877,7 +1056,17 @@ OS.settings.setNotificationSettings({
 
 ```javascript
 var result = OS.settings.getApps();
-// { success: true, data: [{ appId, name, packageName, version, description, author, runtimeType, permissions, maxInstances, autoStart }] }
+// { success: true, data: [{ appId, name, packageName, version, description, author, runtimeType, permissions, maxInstances, autoStart, consentRevocable }] }
+```
+
+### revokeAppConsent(appId)
+
+需要 `permission.manage-permissions` 與 `process.terminate`。要求使用者確認後撤回目前登入使用者對該 App 各來源的同意，並終止該 App 執行中的程序及其子程序；資料不會刪除。手動啟動時可重新審查。已載入的 Library 需要重新啟動系統，確認後會自動重啟；核心免審 App、內建系統終端和呼叫者自身不能透過此 API 撤回。持久化或程序終止失敗時回傳錯誤；終止失敗不代表撤回紀錄已回滾。
+
+```javascript
+OS.settings.revokeAppConsent(appId).then(function (result) {
+  // { success: true, data: { restartRequired: false } } 或 { success: false, error: '...' }
+});
 ```
 
 ### getAppProcesses()
@@ -1113,7 +1302,7 @@ globalThis.onDialogResult = function(result) {
 | `globalThis.onConsoleInput` | Console 使用者輸入 | `line: string` |
 | `globalThis.onKeyboardEvent` | 鍵盤事件 | `event: object` |
 | `globalThis.onFileOpen` | 檔案開啟事件（從檔案管理器等） | `fileInfo: object` |
-| `globalThis.onDialogResult` | 對話框結果 | `result: { cancelled, path?, tier?, filename? }` |
+| `globalThis.onDialogResult` | 對話框與本機安裝／解除安裝結果 | 依請求類型包含 `requestId`、結果及錯誤等欄位 |
 
 ---
 

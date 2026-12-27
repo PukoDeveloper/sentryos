@@ -10,6 +10,10 @@ var win = OS.ui.createWindow({
 var activeTab = 'processes';
 var selectedPid = null;
 
+function nativeButton(text, style, id) {
+  return OS.ui.native('button', { id: id, text: text, style: style, compat: true, events: ['click'], attributes: { size: 'small' } });
+}
+
 // ── Style constants ─────────────────────────────────────────
 var S = {
   card: { padding: '14px', borderRadius: '10px', background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.06)' },
@@ -125,7 +129,7 @@ function renderTabBar() {
   for (var i = 0; i < tabs.length; i++) {
     var t = tabs[i];
     var isActive = t.id === activeTab;
-    items.push(OS.ui.button(t.label, {
+    items.push(nativeButton(t.label, {
       fontSize: '12px',
       padding: '7px 14px',
       borderRadius: '8px 8px 0 0',
@@ -135,7 +139,7 @@ function renderTabBar() {
       fontWeight: isActive ? 'bold' : 'normal',
     }, 'tab-' + t.id));
   }
-  var refreshBtn = OS.ui.button('⟳', {
+  var refreshBtn = nativeButton('⟳', {
     fontSize: '14px',
     padding: '5px 10px',
     borderRadius: '8px',
@@ -176,7 +180,7 @@ function renderProcessesTab() {
         ], { gap: '4px', flex: '1' }),
         OS.ui.stack([
           OS.ui.label('PID ' + p.pid, S.dimText),
-          OS.ui.button(isSel ? '已選擇' : '選擇', {
+          nativeButton(isSel ? '已選擇' : '選擇', {
             fontSize: '11px', padding: '4px 12px', borderRadius: '6px',
             background: isSel ? 'rgba(74,144,217,0.4)' : 'rgba(255,255,255,0.06)',
             color: '#d8e8ff', border: '1px solid rgba(255,255,255,0.08)',
@@ -191,7 +195,7 @@ function renderProcessesTab() {
   }
 
   var actions = OS.ui.stack([
-    OS.ui.button('終止程序', {
+    nativeButton('終止程序', {
       fontSize: '12px', padding: '6px 16px', borderRadius: '8px',
       background: selectedPid ? 'rgba(255,80,80,0.25)' : 'rgba(255,255,255,0.04)',
       color: selectedPid ? '#ff8a8a' : 'rgba(216,232,255,0.3)',
@@ -581,6 +585,27 @@ function renderPerformanceTab() {
     ], { flexDirection: 'row', gap: '8px', padding: '2px 0', alignItems: 'center' }));
   }
 
+  var diagnosticLabels = {
+    ExecutionBudgetExceeded: '執行逾時（程序可能無回應）',
+    GuestError: '應用程式執行錯誤',
+    PersistenceFailed: '儲存持久化失敗',
+    StorageCorrupted: '儲存資料損壞',
+    ConsentDenied: '權限審查未同意',
+    PermissionDenied: '權限要求遭拒',
+  };
+  var diagnostics = [OS.ui.label('最近診斷', S.sectionTitle)];
+  var recentDiagnostics = snap.diagnostics || [];
+  for (var i = 0; i < recentDiagnostics.length && i < 8; i++) {
+    var diagnostic = recentDiagnostics[i];
+    diagnostics.push(OS.ui.label(
+      fmtTime(diagnostic.timestamp) + '  ' +
+      (diagnosticLabels[diagnostic.code] || diagnostic.code) +
+      (diagnostic.pid === null ? '' : '  PID ' + diagnostic.pid),
+      { fontSize: '11px', color: '#ffb583', padding: '2px 0' }
+    ));
+  }
+  if (recentDiagnostics.length === 0) diagnostics.push(OS.ui.label('目前沒有診斷事件', S.dimText));
+
   // System totals
   var systemInfo = OS.ui.stack([
     OS.ui.label('事件: ' + snap.events.totalEmits + ' 次', S.dimText),
@@ -592,6 +617,7 @@ function renderPerformanceTab() {
     summary,
     procCards,
     OS.ui.stack(appRows, { gap: '4px' }),
+    OS.ui.stack(diagnostics, { gap: '2px' }),
     OS.ui.stack(recentRows, { gap: '0', flex: '1', overflow: 'auto' }),
     OS.ui.panel([systemInfo], S.statusBar),
   ], { gap: '8px', flexDirection: 'column', flex: '1', padding: '8px 0' });
@@ -791,7 +817,7 @@ function render() {
     ], {
       padding: '12px', gap: '6px', flexDirection: 'column', height: '100%',
     })
-  ]);
+  ], { preserveScroll: true });
 }
 
 render();

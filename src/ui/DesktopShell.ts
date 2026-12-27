@@ -2,6 +2,8 @@ import type { Application } from '../application/ApplicationManager';
 import type { RegisteredApplication } from '../application/ApplicationCatalog';
 import { getAppDiv } from './Bios';
 import { CLOCK_UPDATE_INTERVAL_MS } from '../kernel/constants';
+import { ShellLayout } from './layout/ShellLayout';
+import type { SystemUiModeDefinition, ShellChromeSlot } from './modes/types';
 
 type WindowInfo = { windowId: string; title: string; state: string; processAppId: string; appDefId: string; icon?: string };
 
@@ -67,6 +69,7 @@ class DesktopShell {
   private outsideClickHandler: ((e: MouseEvent) => void) | null = null;
   private startOutsideClickHandler: ((e: MouseEvent) => void) | null = null;
   private clockLabel: HTMLDivElement | null = null;
+  private taskbarTrayEl: HTMLDivElement | null = null;
   private overlays = new Map<string, DesktopOverlayRegistration>();
   private clockTimer: number | null = null;
   private currentTheme: ThemeSettings = {};
@@ -87,6 +90,8 @@ class DesktopShell {
   private compactExpanded = false;
   private compactDragging = false;
   private compactDragOffset = { x: 0, y: 0 };
+  private shellLayout = new ShellLayout();
+  private currentUiMode: SystemUiModeDefinition | null = null;
 
   /** 翻譯輔助：透過外部注入的翻譯函式取得翻譯文字 */
   private t(key: string): string {
@@ -113,6 +118,8 @@ class DesktopShell {
 
     const root = document.createElement('div');
     root.className = 'desktop-shell';
+
+    this.shellLayout.create();
 
     const wallpaperLayer = document.createElement('div');
     wallpaperLayer.className = 'desktop-wallpaper';
@@ -219,19 +226,30 @@ class DesktopShell {
     const appList = document.createElement('div');
     appList.className = 'desktop-taskbar-apps';
 
+    const tray = document.createElement('div');
+    tray.className = 'desktop-taskbar-tray';
+
     const clock = document.createElement('div');
     clock.className = 'desktop-taskbar-clock';
 
+    tray.appendChild(clock);
+
     taskbar.appendChild(startButton);
     taskbar.appendChild(appList);
-    taskbar.appendChild(clock);
+    taskbar.appendChild(tray);
+
+    const taskbarSlot = this.shellLayout.getSlot('taskbar');
+    if (taskbarSlot) {
+      taskbarSlot.appendChild(taskbar);
+      taskbarSlot.appendChild(taskbarTrigger);
+    }
 
     root.appendChild(wallpaperLayer);
     root.appendChild(overlayLayer);
     root.appendChild(windowLayer);
     root.appendChild(startPanel);
-    root.appendChild(taskbar);
-    root.appendChild(taskbarTrigger);
+    this.shellLayout.appendAllSlotsTo(root);
+
     appRoot.appendChild(root);
 
     this.root = root;
@@ -251,6 +269,7 @@ class DesktopShell {
     this.searchTabEl = searchTab;
     this.addFolderBtnEl = addFolderBtn;
     this.clockLabel = clock;
+    this.taskbarTrayEl = tray;
 
     startButton.addEventListener('click', () => {
       this.toggleStartPanel();
@@ -282,6 +301,55 @@ class DesktopShell {
 
   getWindowHost(): HTMLDivElement | null {
     return this.windowLayer;
+  }
+
+  getChromeSlot(slot: ShellChromeSlot): HTMLDivElement | null {
+    return this.shellLayout.getSlot(slot);
+  }
+
+  /** 工作列右側系統匣容器（供 Chrome 元件插入圖示，時鐘固定在最右） */
+  getTaskbarTrayHost(): HTMLDivElement | null {
+    return this.taskbarTrayEl;
+  }
+
+  getUiMode(): SystemUiModeDefinition | null {
+    return this.currentUiMode;
+  }
+
+  /** 套用 UI 模式（由 SystemUiModeManager 呼叫） */
+  applyUiMode(mode: SystemUiModeDefinition): void {
+    if (!this.root) return;
+
+    for (const cls of Array.from(this.root.classList)) {
+      if (cls.startsWith('is-mode-')) this.root.classList.remove(cls);
+    }
+    this.root.classList.add(mode.rootClass);
+
+    this.shellLayout.hideAllSlots();
+    for (const slot of mode.enabledSlots) {
+      this.shellLayout.setSlotVisible(slot, true);
+    }
+
+    if (this.windowLayer) {
+      if (mode.windowInsets) {
+        this.shellLayout.applyWindowInsets(this.windowLayer, mode.windowInsets);
+      } else {
+        this.shellLayout.resetWindowInsets(this.windowLayer);
+      }
+    }
+
+    if (mode.startMenu === false) {
+      this.startPanel?.classList.add('is-hidden');
+      if (this.startButtonEl) this.startButtonEl.style.display = 'none';
+    } else {
+      if (this.startButtonEl) this.startButtonEl.style.removeProperty('display');
+    }
+
+    if (mode.defaultTaskbarMode) {
+      this.setTaskbarMode(mode.defaultTaskbarMode);
+    }
+
+    this.currentUiMode = mode;
   }
 
   setApplications(applications: RegisteredApplication[]): void {
@@ -351,6 +419,7 @@ class DesktopShell {
     this.startSearchList = null;
     this.startFolderList = null;
     this.clockLabel = null;
+    this.taskbarTrayEl = null;
     this.openedWindows.clear();
     this.overlays.clear();
     this.folders = [];
@@ -361,6 +430,13 @@ class DesktopShell {
   }
 
   applyTheme(theme: ThemeSettings): void {
+    if (theme.accentMode !== undefined) {
+      document.documentElement.dataset.sentryUiTheme = theme.accentMode;
+      for (const element of document.querySelectorAll<HTMLElement>('.sentry-native-theme')) {
+        element.classList.toggle('sl-theme-light', theme.accentMode === 'light');
+        element.classList.toggle('sl-theme-dark', theme.accentMode !== 'light');
+      }
+    }
     if (theme.wallpaper !== undefined && this.wallpaperLayer) {
       const wp = theme.wallpaper;
       if (/^https?:\/\/|^data:image\//.test(wp)) {
@@ -1445,3 +1521,4 @@ class DesktopShell {
 }
 
 export { DesktopShell, type DesktopOverlayRegistration, type ThemeSettings, type TaskbarMode };
+export type { SystemUiModeDefinition, ShellChromeSlot } from './modes/types';

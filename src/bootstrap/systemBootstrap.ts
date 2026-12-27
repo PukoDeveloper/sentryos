@@ -5,12 +5,15 @@ import { PermissionsManager } from '../permissions/PermissionsManager';
 import { EventBus } from '../events/EventBus';
 import { ApplicationManager, type Application } from '../application/ApplicationManager';
 import { ProcessManager } from '../process/ProcessManager';
-import { loadApplicationCatalog, loadRemoteApplicationCatalog, normalizeCatalogEntry, type RegisteredApplication, type OsRejectedApp } from '../application/ApplicationCatalog';
+import { loadApplicationCatalog, loadRemoteApplicationCatalog, type RegisteredApplication, type OsRejectedApp } from '../application/ApplicationCatalog';
 import { AppInstaller } from '../application/AppInstaller';
+import { AppConsent } from '../application/AppConsent';
+import { loadLocalApplications } from '../application/LocalApplicationInstaller';
 import { WebFileSystemAdapter } from '../storage/FileSystem';
 import { WindowManager } from '../window/WindowManager';
 import { EnvironmentManager } from '../environment/EnvironmentManager';
 import { DesktopShell } from '../ui/DesktopShell';
+import { SystemUiModeManager } from '../ui/modes/SystemUiModeManager';
 import { NotificationManager } from '../notification/NotificationManager';
 import { SystemMonitor } from '../monitor/SystemMonitor';
 import { SystemAlert } from '../notification/SystemAlert';
@@ -29,7 +32,8 @@ import { AuthProvider } from '../auth/AuthProvider';
 import { Events, USER_DEFAULT_PERMISSIONS, BUILTIN_KERNEL_CONSOLE } from '../kernel/constants';
 import { PluginManager } from '../plugin/PluginManager';
 import { LanguageManager } from '../language/LanguageManager';
-import { desktopShellPack, systemAlertPack, bootstrapPack, kernelConsolePack, appInstallerPack } from '../language/systemPacks';
+import { desktopShellPack, systemAlertPack, bootstrapPack, kernelConsolePack, appInstallerPack, backupPack } from '../language/systemPacks';
+import type { SystemBootstrapConfig } from '../kernel/systemConfig';
 
 // ── Boot log buffer (for error screen) ──────────────────────────
 const bootLog: string[] = [];
@@ -72,7 +76,10 @@ function showSystemError(title: string, error?: unknown, kernel?: Kernel): void 
 }
 
 // ── Bootstrap ───────────────────────────────────────────────────
-async function bootstrapSystem(): Promise<void> {
+async function bootstrapSystem(config: SystemBootstrapConfig = {}): Promise<void> {
+  const pluginPermissions = config.permissions?.pluginPermissions ?? ['*'];
+  const appTypePermissions = config.permissions?.appTypePermissions ?? {};
+
   bios.createBootTerminal();
   bios.init();
   bufferedLog('BOOT', 'INFO', 'Preparing core services');
@@ -80,7 +87,7 @@ async function bootstrapSystem(): Promise<void> {
   // 1. Initialize kernel & core services
   let kernel: Kernel;
   try {
-    kernel = await initializeCore();
+    kernel = await initializeCore(config);
   } catch (err) {
     showSystemError('核心服務初始化失敗', err);
     return;
@@ -97,7 +104,10 @@ async function bootstrapSystem(): Promise<void> {
     const authProvider = new AuthProvider(envManager, networkManager);
     await authProvider.loadConfig();
     const authResult = await lockScreen.show(authProvider);
+    if (!authProvider.endpoint) throw new Error('Authenticated without an authentication endpoint');
     kernel.set('loginUser', authResult.username);
+    kernel.set('loginSubject', authResult.subject ?? null);
+    kernel.set('loginEndpoint', authProvider.endpoint);
     kernel.set('userKey', authResult.userkey);
   }
 
@@ -117,19 +127,28 @@ async function bootstrapSystem(): Promise<void> {
     return;
   }
 
-  // 2.5. Load remote apps from sys:app.js
+  // 2.5. Load remote apps from persisted URL list
   {
     const fileSystem = kernel.resolve('fileSystem');
     const systemAppId = kernel.get('systemAppId');
-    const remoteAppsEntry = fileSystem.read(systemAppId, 'sys', 'app.js');
-    if (!remoteAppsEntry.success) {
-      // First boot: initialize with empty remote app list
-      fileSystem.write(systemAppId, 'sys', 'app.js', [] as string[], { ownerLabel: 'system' });
-    } else {
-      const remoteUrls = remoteAppsEntry.data?.data;
-      if (Array.isArray(remoteUrls) && remoteUrls.length > 0) {
+    const remoteConfig = config.remoteApps ?? {};
+    const enabled = remoteConfig.enabled !== false;
+    const autoLoad = remoteConfig.autoLoadOnBoot !== false;
+    const settingsKey = remoteConfig.settingsKey ?? 'remote-app-settings';
+    const urlsKey = remoteConfig.manifestUrlsKey ?? 'remote-app-urls';
+    const defaultUrls = remoteConfig.defaultUrls ?? [];
+
+    if (enabled && autoLoad) {
+      const settingsResult = fileSystem.read(systemAppId, 'sys', settingsKey);
+      const settings = settingsResult.success && settingsResult.data ? (settingsResult.data.data as { allowCrossOrigin?: boolean } | undefined) : undefined;
+      const allowCrossOrigin = settings?.allowCrossOrigin ?? remoteConfig.allowCrossOrigin ?? false;
+      const urlsResult = fileSystem.read(systemAppId, 'sys', urlsKey);
+      const persistedUrls = urlsResult.success && urlsResult.data ? (urlsResult.data.data as string[] | undefined) ?? [] : [];
+      const remoteUrls = (persistedUrls.length > 0 ? persistedUrls : defaultUrls).filter(Boolean);
+
+      if (remoteUrls.length > 0) {
         try {
-          const remoteResult = await loadRemoteApplicationCatalog(remoteUrls as string[]);
+          const remoteResult = await loadRemoteApplicationCatalog(remoteUrls as string[], { allowCrossOrigin });
           if (remoteResult.success && remoteResult.data) {
             catalogApps = [...catalogApps, ...remoteResult.data.apps];
             allRejectedApps = [...allRejectedApps, ...remoteResult.data.rejected];
@@ -144,21 +163,30 @@ async function bootstrapSystem(): Promise<void> {
     }
   }
 
+  const localCatalog = loadLocalApplications(kernel);
+  if (!localCatalog.success) {
+    showSystemError('本機應用程式目錄載入失敗', localCatalog.error, kernel);
+    return;
+  }
+  catalogApps.push(...localCatalog.apps);
+
   // 3. Register applications
-  const { applications, iconMap } = registerApplications(appManager, catalogApps);
+  const { applications, iconMap } = registerApplications(appManager, catalogApps, appTypePermissions);
+
+  const consolePermissions = config.permissions?.appTypePermissions?.console ?? [];
 
   // Register built-in kernel console as a native application
   appManager.registerBuiltin(BUILTIN_KERNEL_CONSOLE, {
     name: 'System Terminal',
     version: '1.0.0',
-    permissions: [],     // 權限由 userAppId 管理，不需 manifest 層權限
+    permissions: consolePermissions,
     maxInstances: 8,
   });
 
   const kernelConsoleEntry: RegisteredApplication = {
     name: 'System Terminal',
     version: '1.0.0',
-    permissions: [],
+    permissions: consolePermissions,
     maxInstances: 8,
     appId: BUILTIN_KERNEL_CONSOLE,
     packageName: 'system',
@@ -185,6 +213,13 @@ async function bootstrapSystem(): Promise<void> {
     return;
   }
 
+  // 4.5 Apply UI mode from boot config
+  const uiModeManager = kernel.resolve('uiModeManager');
+  uiModeManager.bindShell(desktopShell);
+  const defaultModeId = uiModeManager.resolveDefaultModeId(config.ui);
+  uiModeManager.applyMode(defaultModeId);
+  bufferedLog('BOOT', 'INFO', `UI mode applied: ${defaultModeId}`);
+
   desktopShell.setApplications(catalogApps.filter(a => a.runtimeType !== 'Service' && a.runtimeType !== 'Library' && !a.hidden));
 
   // Register notification overlay
@@ -195,6 +230,32 @@ async function bootstrapSystem(): Promise<void> {
   const systemAlert = kernel.resolve('systemAlert');
   const alertContainer = systemAlert.createContainer();
   desktopShell.registerOverlay({ id: 'system-alert-layer', element: alertContainer, order: 200 });
+  kernel.resolve('fileSystem').onPersistenceError((tier, error) => {
+    kernel.resolve('systemMonitor').recordDiagnostic(error);
+    const language = kernel.resolve('languageManager');
+    systemAlert.show({
+      code: 'SYSTEM_ERROR',
+      title: language.t('alert', 'alert.storage.title'),
+      body: language.t('alert', error === 'StorageCorrupted' ? 'alert.storage.loadFailed' : 'alert.storage.saveFailed'),
+      detail: tier,
+      action: {
+        label: language.t('alert', 'alert.storage.retry'),
+        failure: language.t('alert', 'alert.storage.retryFailed'),
+        run: () => {
+          const result = kernel.resolve('fileSystem').retryPersistence();
+          if (result.success) {
+            systemAlert.show({
+              code: 'SYSTEM_ERROR',
+              level: 'warning',
+              title: language.t('alert', 'alert.storage.title'),
+              body: language.t('alert', 'alert.storage.retrySucceeded'),
+            });
+          }
+          return result.success;
+        },
+      },
+    });
+  });
 
   // Register app installer overlay
   const appInstallerService = kernel.resolve('appInstaller');
@@ -215,11 +276,8 @@ async function bootstrapSystem(): Promise<void> {
     }
   }
 
-  // Boot-time permission consent check for remote apps
-  // For each entry in sys/app.js, verify that the user has previously consented to the
-  // app's permissions. If new permissions were added since last install, show re-consent.
-  // Apps whose consent is declined are removed from the catalog and from sys/app.js.
-  await checkRemoteAppConsent(kernel, appInstallerService, catalogApps);
+  const appConsent = new AppConsent(kernel);
+  kernel.register('appConsent', appConsent);
 
   // 5. Create window manager
   const windowHost = desktopShell.getWindowHost();
@@ -237,13 +295,20 @@ async function bootstrapSystem(): Promise<void> {
 
   const windowManager = new WindowManager(windowHost, (event) => {
     launcher.onWindowUiEvent(event);
-  });
+  }, action => kernel.resolve('languageManager').t('desktop', `window.${action}`));
   kernel.register('windowManager', windowManager);
 
   // Wire floating taskbar mode to window manager (MUST register BEFORE restoring theme)
   desktopShell.onTaskbarModeChange((mode) => {
     const height = mode === 'docked' ? 96 : mode === 'fullwidth' ? 64 : 0;
     windowManager.setMaximizedTaskbarHeight(height);
+  });
+
+  // Reflow maximized windows when UI mode changes (insets / taskbar layout)
+  uiModeManager.onModeChange(() => {
+    const mode = desktopShell.getTaskbarMode();
+    const height = mode === 'docked' ? 96 : mode === 'fullwidth' ? 64 : 0;
+    windowManager.setMaximizedTaskbarHeight(height, true);
   });
 
   // Restore persisted theme settings (now that taskbar mode handler is registered)
@@ -253,6 +318,19 @@ async function bootstrapSystem(): Promise<void> {
     const savedTheme = fs.read(sysId, 'sys', 'system-theme');
     if (savedTheme.success && savedTheme.data) {
       desktopShell.applyTheme(savedTheme.data.data as Parameters<typeof desktopShell.applyTheme>[0]);
+    }
+  }
+
+  // Restore persisted UI mode (overrides boot default if user previously saved a preference)
+  {
+    const fs = kernel.resolve('fileSystem');
+    const sysId = kernel.get('systemAppId');
+    const savedMode = fs.read(sysId, 'sys', 'system-ui-mode');
+    if (savedMode.success && savedMode.data) {
+      const modeId = (savedMode.data.data as { modeId?: string })?.modeId;
+      if (modeId && uiModeManager.applyMode(modeId)) {
+        bufferedLog('BOOT', 'INFO', `UI mode restored from settings: ${modeId}`);
+      }
     }
   }
 
@@ -319,12 +397,19 @@ async function bootstrapSystem(): Promise<void> {
     windowManager.focusWindow(processAppId, windowId);
   });
 
+  let releaseLibraries!: () => void;
+  const librariesReady = new Promise<void>(resolve => { releaseLibraries = resolve; });
   desktopShell.onLaunchRequest((app) => {
-    if (app.appId === BUILTIN_KERNEL_CONSOLE) {
-      launcher.launchKernelConsole(BUILTIN_KERNEL_CONSOLE, app.name, app.icon);
-    } else {
-      launcher.launchApplication({ app, type: app.runtimeType });
-    }
+    void librariesReady.then(async () => {
+      if (app.appId === BUILTIN_KERNEL_CONSOLE) {
+        await launcher.launchKernelConsole(BUILTIN_KERNEL_CONSOLE, app.name, app.icon);
+      } else {
+        await launcher.launchApplication({ app, type: app.runtimeType });
+      }
+    }).catch(error => {
+      console.error('[BOOT] Queued application launch failed:', error);
+      systemAlert.show({ code: 'APP_LAUNCH_FAILED', detail: app.name });
+    });
   });
 
   // 7.5 Wire keyboard events
@@ -362,12 +447,39 @@ async function bootstrapSystem(): Promise<void> {
 
   // 8. Load plugins
   try {
-    const pluginManager = new PluginManager(kernel);
+    const pluginManager = new PluginManager(kernel, {
+      defaultPermissions: pluginPermissions,
+      appTypePermissions,
+    });
     kernel.register('pluginManager', pluginManager);
 
     const pluginListRes = await fetch('/plugins.json');
     if (pluginListRes.ok) {
-      const pluginPaths: string[] = await pluginListRes.json();
+      const pluginPaths: unknown = await pluginListRes.json();
+      if (!Array.isArray(pluginPaths) || !pluginPaths.every(path => typeof path === 'string')) {
+        throw new Error('plugins.json must contain an array of plugin paths');
+      }
+      if (pluginPaths.length > 0) {
+        const sources = pluginPaths.map(path => {
+          try {
+            const url = new URL(path, window.location.href);
+            return `${url.origin}${url.pathname}`;
+          } catch {
+            return '[invalid URL]';
+          }
+        });
+        const language = kernel.resolve('languageManager');
+        const warning = language.t('bootstrap', 'boot.pluginTrust.body');
+        bufferedLog('BOOT', 'WARN', `${warning} ${sources.join(', ')}`);
+        kernel.resolve('notificationManager').notify({
+          title: language.t('bootstrap', 'boot.pluginTrust.title'),
+          body: `${warning}\n${sources.join('\n')}`,
+          type: 'warning',
+          duration: 0,
+          source: 'SentryOS',
+          bypassDoNotDisturb: true,
+        });
+      }
       const result = await pluginManager.loadPlugins(pluginPaths);
       for (const path of result.loaded) {
         bufferedLog('BOOT', 'INFO', `Plugin loaded: ${path}`);
@@ -389,16 +501,26 @@ async function bootstrapSystem(): Promise<void> {
   const autoStartApps = catalogApps.filter(a => a.runtimeType !== 'Library' && a.autoStart);
 
   for (const lib of libraries) {
-    await launcher.launchApplication({ app: lib, type: 'Library', callerAppId: systemAppIdForBoot });
+    const result = await launcher.launchApplication({ app: lib, type: 'Library', callerAppId: systemAppIdForBoot });
+    if (!result.success && result.error !== 'ConsentDenied') {
+      bios.log('BOOT', 'ERROR', `Failed to preload library ${lib.name}: ${result.error ?? 'UnknownError'}`);
+      systemAlert.show({ code: 'APP_LAUNCH_FAILED', detail: `${lib.name}: ${result.error ?? 'UnknownError'}` });
+    }
   }
+  releaseLibraries();
   for (const app of autoStartApps) {
     await launcher.launchApplication({ app, type: app.runtimeType, callerAppId: systemAppIdForBoot });
+  }
+
+  if (import.meta.env.DEV) {
+    const { installAppHotReload } = await import('../development/appHotReload');
+    installAppHotReload(kernel);
   }
 
   bios.destroyBootTerminal();
 }
 
-async function initializeCore(): Promise<Kernel> {
+async function initializeCore(config: SystemBootstrapConfig = {}): Promise<Kernel> {
   await initializeQuickJS();
   bufferedLog('BOOT', 'INFO', 'QuickJS WASM runtime loaded');
 
@@ -415,8 +537,15 @@ async function initializeCore(): Promise<Kernel> {
   const systemAppId = initResult.data;
   kernel.set('systemAppId', systemAppId);
 
+  const resolvedSystemName = config.system?.name ?? 'SentryOS';
+  const resolvedSystemVersion = config.system?.version ?? '1.0.0';
+  kernel.set('systemRuntime', { name: resolvedSystemName, version: resolvedSystemVersion });
+  kernel.set('systemConfig', config);
+
+  const userDefaultPermissions = config.permissions?.userDefaultPermissions ?? USER_DEFAULT_PERMISSIONS;
+
   // 建立使用者權限實體（與系統分離，受 USER_DEFAULT_PERMISSIONS 約束）
-  const userResult = permissions.createUser(systemAppId, USER_DEFAULT_PERMISSIONS);
+  const userResult = permissions.createUser(systemAppId, userDefaultPermissions);
   if (!userResult.success || typeof userResult.data !== 'string') {
     throw new Error('User session creation failed');
   }
@@ -432,14 +561,18 @@ async function initializeCore(): Promise<Kernel> {
   const processManager = new ProcessManager(kernel);
   kernel.register('processManager', processManager);
 
-  const runtime = new ScriptRuntime(kernel);
+  const runtime = new ScriptRuntime(kernel, config.quickjs);
   kernel.register('runtime', runtime);
 
   const runtimeRegistry = new RuntimeRegistry();
   runtimeRegistry.register('quickjs', runtime);
   kernel.register('runtimeRegistry', runtimeRegistry);
 
-  const fileSystem = new WebFileSystemAdapter(kernel);
+  const fileSystem = new WebFileSystemAdapter(kernel, {
+    totalCapacity: config.storage?.totalCapacity,
+    tierCapacities: config.storage?.tierCapacities,
+    tiers: config.storage?.tiers,
+  });
   kernel.register('fileSystem', fileSystem);
 
   const environmentManager = new EnvironmentManager();
@@ -454,6 +587,7 @@ async function initializeCore(): Promise<Kernel> {
   languageManager.registerSystemPack('bootstrap', bootstrapPack);
   languageManager.registerSystemPack('console', kernelConsolePack);
   languageManager.registerSystemPack('installer', appInstallerPack);
+  languageManager.registerSystemPack('backup', backupPack);
 
   const notificationManager = new NotificationManager();
   kernel.register('notificationManager', notificationManager);
@@ -485,6 +619,11 @@ async function initializeCore(): Promise<Kernel> {
   const desktopShell = new DesktopShell();
   kernel.register('desktopShell', desktopShell);
 
+  const uiModeManager = new SystemUiModeManager();
+  uiModeManager.configure(config.ui);
+  uiModeManager.bindKernel(kernel);
+  kernel.register('uiModeManager', uiModeManager);
+
   const bootStartTime = Date.now();
   kernel.set('bootStartTime', bootStartTime);
 
@@ -496,14 +635,45 @@ async function initializeCore(): Promise<Kernel> {
   return kernel;
 }
 
-function registerApplications(appManager: ApplicationManager, apps: RegisteredApplication[]): { applications: Application[]; iconMap: Map<string, string> } {
+function registerApplications(
+  appManager: ApplicationManager,
+  apps: RegisteredApplication[],
+  appTypePermissions: Partial<Record<'window' | 'console' | 'service' | 'library' | 'plugin', string[]>> = {}
+): { applications: Application[]; iconMap: Map<string, string> } {
   const applications: Application[] = [];
   const iconMap = new Map<string, string>();
+  const trustedDefaults: Partial<Record<'window' | 'console' | 'service' | 'library' | 'plugin', string[]>> = {
+    window: ['window.create'],
+    console: ['console.write', 'console.read'],
+    service: ['service.publish-health'],
+    library: ['env.library.load'],
+  };
+  const selected = new Map<string, RegisteredApplication>();
   for (const app of apps) {
+    if (!app.manifestId || app.manifestId === BUILTIN_KERNEL_CONSOLE) continue;
+    const previous = selected.get(app.manifestId);
+    if (!previous || (previous.verifiedCoreSource === undefined && app.verifiedCoreSource !== undefined)) {
+      selected.set(app.manifestId, app);
+    }
+  }
+  for (let index = apps.length - 1; index >= 0; index--) {
+    const app = apps[index];
+    if (app.manifestId && (app.manifestId === BUILTIN_KERNEL_CONSOLE || selected.get(app.manifestId) !== app)) {
+      console.warn(`[BOOT] Ignoring duplicate or reserved application ID: ${app.manifestId}`);
+      apps.splice(index, 1);
+    }
+  }
+  for (const app of apps) {
+    const runtimeKey = app.runtimeType.toLowerCase() as keyof typeof appTypePermissions;
+    const defaultPermissions = appTypePermissions[runtimeKey] ?? [];
+    app.coreConsentExempt = app.verifiedCoreSource !== undefined
+      && defaultPermissions.every(permission => trustedDefaults[runtimeKey]?.includes(permission));
+    const mergedPermissions = Array.from(new Set([...(defaultPermissions ?? []), ...(app.permissions ?? [])]));
+
     const appId = appManager.register({
       name: app.name,
       version: app.version,
-      permissions: app.permissions,
+      permissions: mergedPermissions,
       maxInstances: app.maxInstances,
     }, app.manifestId);
 
@@ -589,124 +759,6 @@ function populateDefaultRegistry(kernel: Kernel, catalogApps: RegisteredApplicat
 
   // 持久化初始設定
   registry.persist();
-}
-
-// ── Boot-time remote app permission consent check ──────────────
-
-/** Returns true if the URL uses http or https scheme. */
-function isRemoteUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 比對每個遠端 App 的目前權限與已同意的快取權限。
- * - 若從未同意（app-grants 中無記錄）→ 顯示完整安裝對話框
- * - 若有新增權限 → 顯示重新同意對話框
- * - 若使用者拒絕 → 從 sys:app.js 移除，並從 catalogApps 剔除
- * - 若使用者同意或無變更 → 更新 app-grants 快取
- *
- * catalogApps 陣列會被就地修改（splice 移除被拒絕的項目）。
- * 呼叫完成後，呼叫端應重新呼叫 desktopShell.setApplications() 以同步最新清單。
- */
-async function checkRemoteAppConsent(
-  kernel: Kernel,
-  appInstaller: import('../application/AppInstaller').AppInstaller,
-  catalogApps: RegisteredApplication[]
-): Promise<void> {
-  const fileSystem = kernel.resolve('fileSystem');
-  const systemAppId = kernel.get('systemAppId');
-  const appManager = kernel.resolve('appManager');
-
-  const appJsResult = fileSystem.read(systemAppId, 'sys', 'app.js');
-  if (!appJsResult.success || !Array.isArray(appJsResult.data?.data)) return;
-
-  const rawEntries = appJsResult.data!.data as string[];
-  if (rawEntries.length === 0) return;
-
-  /** Map normalizedManifestUrl → { info, appsInCatalog } */
-  const urlToApps = new Map<string, { name: string; version?: string; author?: string; description?: string; permissions: string[]; appsInCatalog: RegisteredApplication[] }>();
-
-  for (const rawEntry of rawEntries) {
-    const normalizedUrl = normalizeCatalogEntry(rawEntry);
-    if (!isRemoteUrl(normalizedUrl)) continue;  // local paths don't need consent
-
-    const entryBasePath = normalizedUrl.slice(0, normalizedUrl.lastIndexOf('/'));
-    const appsFromUrl = catalogApps.filter(a => a.entryPath === entryBasePath);
-    if (appsFromUrl.length === 0) continue;  // failed to load at boot — skip (don't remove)
-
-    // Collect all permissions from all apps in this package
-    const allPerms = new Set<string>();
-    for (const a of appsFromUrl) {
-      for (const p of a.permissions) allPerms.add(p);
-    }
-
-    urlToApps.set(normalizedUrl, {
-      name: appsFromUrl[0].packageName || appsFromUrl[0].name,
-      version: appsFromUrl[0].version,
-      permissions: Array.from(allPerms),
-      appsInCatalog: appsFromUrl,
-    });
-  }
-
-  const toRemove: string[] = [];
-
-  for (const [manifestUrl, entry] of urlToApps) {
-    const storedPerms = appInstaller.getGrantedPermissions(manifestUrl);
-    const info = {
-      name: entry.name,
-      version: entry.version,
-      permissions: entry.permissions,
-      manifestUrl,
-    };
-
-    let accepted = true;
-
-    if (storedPerms === null) {
-      // Never consented — show full install consent dialog
-      const result = await appInstaller.requestInstall(info);
-      accepted = result.confirmed;
-    } else {
-      // Check for new permissions since last consent
-      const newPerms = entry.permissions.filter(p => !storedPerms.includes(p));
-      if (newPerms.length > 0) {
-        // New permissions added — show re-consent dialog
-        accepted = await appInstaller.requestReConsent({ ...info, newPermissions: newPerms });
-      } else if (entry.permissions.length < storedPerms.length) {
-        // Permissions only reduced — silently update the cache
-        appInstaller.updateGrants(manifestUrl, entry.permissions);
-      }
-      // Otherwise permissions unchanged — nothing to do
-    }
-
-    if (!accepted) {
-      toRemove.push(manifestUrl);
-    }
-  }
-
-  if (toRemove.length === 0) return;
-
-  // Remove declined apps from sys:app.js and from catalogApps
-  for (const manifestUrl of toRemove) {
-    appInstaller.removeInstall(manifestUrl);
-    const appsToRemove = urlToApps.get(manifestUrl)?.appsInCatalog ?? [];
-    for (const app of appsToRemove) {
-      const idx = catalogApps.indexOf(app);
-      if (idx !== -1) catalogApps.splice(idx, 1);
-      if (app.appId) {
-        try { appManager.unregister(app.appId); } catch { /* ignore */ }
-      }
-    }
-    bufferedLog('BOOT', 'INFO', `Removed declined remote app: ${manifestUrl}`);
-  }
-
-  // Re-sync the desktop shell app list after removals
-  const desktopShell = kernel.resolve('desktopShell');
-  desktopShell.setApplications(catalogApps.filter(a => a.runtimeType !== 'Service' && a.runtimeType !== 'Library' && !a.hidden));
 }
 
 export { bootstrapSystem };

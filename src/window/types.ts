@@ -7,9 +7,9 @@ type WindowState = 'normal' | 'minimized' | 'maximized' | 'closed';
 type WindowControlType =
     | 'label' | 'button' | 'stack' | 'panel'
     | 'input' | 'textarea' | 'checkbox' | 'select'
-    | 'image' | 'separator' | 'progress' | 'list';
+    | 'image' | 'separator' | 'progress' | 'list' | 'native';
 
-type WindowUiEventType = 'click' | 'change' | 'submit' | 'dblclick' | 'contextmenu' | 'contextmenu-select';
+type WindowUiEventType = 'click' | 'change' | 'submit' | 'input' | 'focus' | 'blur' | 'dblclick' | 'contextmenu' | 'contextmenu-select' | `sl-${string}`;
 
 interface ContextMenuItem {
     id: string;
@@ -29,6 +29,7 @@ type WindowSystemError =
     | 'NodeNotFound'
     | 'Closed'
     | 'InvalidOperation'
+    | 'CloseCancelled'
     | 'RateLimitExceeded';
 
 type WindowSystemResult<TData = unknown> = {
@@ -171,10 +172,19 @@ interface WindowListNode extends WindowUiNodeBase {
     children?: WindowUiNode[];
 }
 
+interface WindowNativeNode extends WindowUiNodeBase {
+    type: 'native';
+    component: string;
+    compat?: boolean;
+    text?: string;
+    attributes?: Record<string, string | number | boolean | null>;
+    children?: WindowUiNode[];
+}
+
 type WindowUiNode =
     | WindowLabelNode | WindowButtonNode | WindowPanelNode | WindowStackNode
     | WindowInputNode | WindowTextareaNode | WindowCheckboxNode | WindowSelectNode
-    | WindowImageNode | WindowSeparatorNode | WindowProgressNode | WindowListNode;
+    | WindowImageNode | WindowSeparatorNode | WindowProgressNode | WindowListNode | WindowNativeNode;
 
 interface WindowUiNodePatch {
     text?: string;
@@ -188,6 +198,7 @@ interface WindowUiNodePatch {
     label?: string;
     color?: string;
     rows?: number;
+    attributes?: Record<string, string | number | boolean | null>;
 }
 
 interface WindowUiEvent {
@@ -199,6 +210,7 @@ interface WindowUiEvent {
     value?: unknown;
     x?: number;
     y?: number;
+    detail?: Record<string, string | number | boolean | null>;
 }
 
 interface WindowLifecycleEvent {
@@ -262,6 +274,7 @@ export type {
     WindowLabelNode,
     WindowLifecycleEvent,
     WindowListNode,
+    WindowNativeNode,
     WindowPanelNode,
     WindowProcessContext,
     WindowProgressNode,

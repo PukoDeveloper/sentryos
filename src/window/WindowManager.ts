@@ -26,7 +26,9 @@ import { uiComponentRegistry } from './UiComponentRegistry';
 import type { RenderContext } from './UiComponentRegistry';
 import { renderAnsiLine } from '../console/AnsiParser';
 import { toIterable } from './toIterable';
+import { captureScrollPositions, restoreScrollPositions } from './scrollState';
 import './builtinComponents';
+import { applyNativeTheme, validateNativeAttributes } from './nativeComponents';
 
 const ANIM_CLOSE_MS    = 220;
 const ANIM_MINIMIZE_MS = 280;
@@ -40,7 +42,9 @@ class WindowManager {
     private readonly processWindows = new Map<string, Set<string>>();
     private readonly eventBindings = new Map<string, WindowUiEvent>();
     private readonly windowNodeMaps = new Map<string, Map<string, HTMLElement>>();
+    private readonly closeGuards = new Map<string, Set<() => boolean>>();
     private readonly uiEventHandler: (event: WindowUiEvent) => void;
+    private readonly translateWindowAction: (action: 'minimize' | 'maximize' | 'close') => string;
     private zCounter = Z_INDEX_WINDOW_BASE;
     private windowCounter = 0;
     private eventCounter = 0;
@@ -57,10 +61,40 @@ class WindowManager {
     private static readonly WINDOW_RATE_WINDOW_MS = 1000;
     /** 貼靠預覽遮罩 */
     private snapPreviewEl: HTMLElement | null = null;
+    private readonly shortcutHandler = (event: KeyboardEvent): void => {
+        if (event.defaultPrevented || event.repeat || event.isComposing || !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return;
+        const desktop = this.host.closest('.desktop-shell');
+        if (!desktop || !(event.target instanceof Node) || !desktop.contains(event.target)) return;
+        if (event.composedPath().some(node => node instanceof HTMLElement && (
+            node.isContentEditable || node.matches('input, textarea, select, sl-input, sl-textarea, [role="textbox"]')
+        ))) return;
+        const current = this.focusedWindowId ? this.windows.get(this.focusedWindowId) : undefined;
+        if (!current || current.state === 'closed' || current.state === 'minimized' || this.blockedOverlays.has(current.id)) return;
+        const key = event.key.toLowerCase();
+        if (key === 'm') {
+            if (current.state === 'maximized') this.restoreWindow(current.processAppId, current.id);
+            else this.maximizeWindow(current.processAppId, current.id);
+            current.root.focus();
+        } else if (key === 'n') {
+            this.minimizeWindow(current.processAppId, current.id);
+        } else if (key === 'w') {
+            this.closeWindow(current.processAppId, current.id);
+        } else if (key === 'f') {
+            current.root.focus();
+        } else return;
+        event.preventDefault();
+    };
 
-    constructor(host: HTMLElement, uiEventHandler: (event: WindowUiEvent) => void) {
+    constructor(
+        host: HTMLElement,
+        uiEventHandler: (event: WindowUiEvent) => void,
+        translateWindowAction: (action: 'minimize' | 'maximize' | 'close') => string =
+            action => ({ minimize: 'Minimize window', maximize: 'Maximize or restore window', close: 'Close window' })[action],
+    ) {
         this.host = host;
         this.uiEventHandler = uiEventHandler;
+        this.translateWindowAction = translateWindowAction;
+        document.addEventListener('keydown', this.shortcutHandler);
     }
 
     setWindowChangeListener(listener: (event: WindowLifecycleEvent) => void): void {
@@ -69,6 +103,7 @@ class WindowManager {
 
     /** 清理所有視窗、DOM 元素及內部狀態。應在系統關閉時呼叫。 */
     destroy(): void {
+        document.removeEventListener('keydown', this.shortcutHandler);
         this.closeContextMenu();
         this.hideSnapPreview();
         for (const descriptor of this.windows.values()) {
@@ -81,6 +116,7 @@ class WindowManager {
         this.processWindows.clear();
         this.eventBindings.clear();
         this.windowNodeMaps.clear();
+        this.closeGuards.clear();
         this.blockedOverlays.clear();
         this.focusedWindowId = null;
         this.windowChangeListener = undefined;
@@ -120,6 +156,7 @@ class WindowManager {
         const windowId = `window_${Date.now()}_${this.windowCounter++}`;
         const root = document.createElement('div');
         root.className = 'window-shell';
+        root.tabIndex = -1;
         root.dataset.windowId = windowId;
 
         const frame = document.createElement('div');
@@ -153,6 +190,12 @@ class WindowManager {
         const closeButton = this.createTitlebarButton('×', () => {
             this.closeWindow(context.processAppId, windowId);
         });
+        for (const [button, action] of [
+            [minimizeButton, 'minimize'], [maximizeButton, 'maximize'], [closeButton, 'close'],
+        ] as const) {
+            button.dataset.windowAction = action;
+            button.setAttribute('aria-label', this.translateWindowAction(action));
+        }
 
         actions.appendChild(minimizeButton);
         actions.appendChild(maximizeButton);
@@ -236,23 +279,19 @@ class WindowManager {
             focusControlId = htmlActive.dataset.controlId
                 ?? (htmlActive.closest('[data-control-id]') as HTMLElement | null)?.dataset.controlId
                 ?? null;
-            if (activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement) {
-                focusCursorStart = activeEl.selectionStart;
-                focusCursorEnd = activeEl.selectionEnd;
+            const focusedInput = activeEl.shadowRoot?.activeElement ?? activeEl;
+            if (focusedInput instanceof HTMLInputElement || focusedInput instanceof HTMLTextAreaElement) {
+                focusCursorStart = focusedInput.selectionStart;
+                focusCursorEnd = focusedInput.selectionEnd;
             }
         }
 
         // Save scroll positions before re-render
-        const scrollMap = new Map<string, { top: number; left: number }>();
+        let scrollPositions: ReturnType<typeof captureScrollPositions> = [];
         let contentScroll: { top: number; left: number } | null = null;
         if (options?.preserveScroll) {
             contentScroll = { top: windowDescriptor.content.scrollTop, left: windowDescriptor.content.scrollLeft };
-            const scrollable = windowDescriptor.content.querySelectorAll<HTMLElement>('[data-control-id]');
-            for (const el of scrollable) {
-                if (el.scrollTop !== 0 || el.scrollLeft !== 0) {
-                    scrollMap.set(el.dataset.controlId!, { top: el.scrollTop, left: el.scrollLeft });
-                }
-            }
+            scrollPositions = captureScrollPositions(windowDescriptor.content);
         }
 
         windowDescriptor.content.replaceChildren();
@@ -275,6 +314,18 @@ class WindowManager {
                     if ((target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) && focusCursorStart !== null) {
                         target.setSelectionRange(focusCursorStart, focusCursorEnd);
                     }
+                } else if (target.dataset.controlType === 'native' && 'updateComplete' in target) {
+                    const component = target as HTMLElement & {
+                        updateComplete: Promise<unknown>;
+                        setSelectionRange?: (start: number, end: number) => void;
+                    };
+                    void component.updateComplete.then(() => {
+                        if (!component.isConnected || (document.activeElement && document.activeElement !== document.body)) return;
+                        component.focus();
+                        if (focusCursorStart !== null && focusCursorEnd !== null && component.setSelectionRange) {
+                            component.setSelectionRange(focusCursorStart, focusCursorEnd);
+                        }
+                    }).catch(error => console.error('Failed to restore native UI focus:', error));
                 } else {
                     const inner = target.querySelector('input') as HTMLElement | null;
                     (inner ?? target).focus();
@@ -288,13 +339,20 @@ class WindowManager {
                 windowDescriptor.content.scrollTop = contentScroll.top;
                 windowDescriptor.content.scrollLeft = contentScroll.left;
             }
-            for (const [controlId, scroll] of scrollMap) {
-                const el = nodeMap.get(controlId);
-                if (el) {
-                    el.scrollTop = scroll.top;
-                    el.scrollLeft = scroll.left;
+            const applied = restoreScrollPositions(windowDescriptor.content, nodeMap, scrollPositions);
+            const appliedContent = { top: windowDescriptor.content.scrollTop, left: windowDescriptor.content.scrollLeft };
+            const pending = Array.from(windowDescriptor.content.querySelectorAll<HTMLElement>('[data-control-type="native"]'))
+                .map(element => (element as HTMLElement & { updateComplete?: Promise<unknown> }).updateComplete)
+                .filter((update): update is Promise<unknown> => update !== undefined);
+            if (pending.length) void Promise.all(pending).then(() => {
+                if (this.windowNodeMaps.get(windowId) !== nodeMap) return;
+                if (contentScroll && windowDescriptor.content.scrollTop === appliedContent.top
+                    && windowDescriptor.content.scrollLeft === appliedContent.left) {
+                    windowDescriptor.content.scrollTop = contentScroll.top;
+                    windowDescriptor.content.scrollLeft = contentScroll.left;
                 }
-            }
+                restoreScrollPositions(windowDescriptor.content, nodeMap, scrollPositions, applied);
+            }).catch(error => console.error('Failed to restore native UI scroll:', error));
         }
 
         return { success: true, data: windowId };
@@ -323,16 +381,18 @@ class WindowManager {
             const renderer = uiComponentRegistry.getRenderer(controlType);
             if (renderer?.patch) {
                 const ctx = this.buildRenderContext(descriptor.data!, processAppId);
+                if (controlType === 'native') validateNativeAttributes(element, patch.attributes);
                 // For container patches, clean up child bindings first
-                if (patch.children !== undefined && ['panel', 'stack', 'list'].includes(controlType)) {
+                if ((patch.children !== undefined || (controlType === 'native' && patch.text !== undefined))
+                    && ['panel', 'stack', 'list', 'native'].includes(controlType)) {
                     this.removeChildrenFromNodeMap(windowId, element);
-                    this.pruneChildBindings(windowId, element);
+                    this.pruneChildBindings(windowId, element, false);
                 }
                 renderer.patch(element, patch, ctx);
             }
         }
 
-        if (patch.style) {
+        if (patch.style && controlType !== 'native') {
             this.applyNodeStyle(element, patch.style);
         }
 
@@ -356,6 +416,7 @@ class WindowManager {
         }
 
         this.removeChildrenFromNodeMap(windowId, element);
+        this.pruneChildBindings(windowId, element);
         nodeMap.delete(nodeId);
         element.remove();
 
@@ -386,13 +447,29 @@ class WindowManager {
         return { success: true, data: parentId };
     }
 
-    closeWindow(processAppId: string, windowId: string): WindowSystemResult<string> {
+    registerCloseGuard(processAppId: string, windowId: string, guard: () => boolean): WindowSystemResult<() => void> {
+        const descriptor = this.getOwnedWindow(processAppId, windowId);
+        if (!descriptor.success) return { success: false, error: descriptor.error };
+        if (typeof guard !== 'function') return { success: false, error: 'InvalidOperation' };
+        const guards = this.closeGuards.get(windowId) ?? new Set<() => boolean>();
+        guards.add(guard);
+        this.closeGuards.set(windowId, guards);
+        return { success: true, data: () => {
+            guards.delete(guard);
+            if (guards.size === 0 && this.closeGuards.get(windowId) === guards) this.closeGuards.delete(windowId);
+        } };
+    }
+
+    closeWindow(processAppId: string, windowId: string, force = false): WindowSystemResult<string> {
         const descriptor = this.getOwnedWindow(processAppId, windowId);
         if (!descriptor.success) {
             return { success: false, error: descriptor.error };
         }
 
         const current = descriptor.data!;
+        if (!force && [...(this.closeGuards.get(windowId) ?? [])].some(guard => !guard())) {
+            return { success: false, error: 'CloseCancelled' };
+        }
         current.state = 'closed';
         current.root.classList.add('is-closing');
 
@@ -405,6 +482,7 @@ class WindowManager {
         this.processWindows.get(processAppId)?.delete(windowId);
         this.pruneBindings(windowId);
         this.windowNodeMaps.delete(windowId);
+        this.closeGuards.delete(windowId);
         if (this.focusedWindowId === windowId) {
             this.focusedWindowId = null;
         }
@@ -545,6 +623,15 @@ class WindowManager {
         this.focusedWindowId = windowId;
         this.emitWindowChange('focused', current);
         return { success: true, data: windowId };
+    }
+
+    refreshWindowLabels(): void {
+        for (const descriptor of this.windows.values()) {
+            for (const action of ['minimize', 'maximize', 'close'] as const) {
+                descriptor.root.querySelector(`[data-window-action="${action}"]`)
+                    ?.setAttribute('aria-label', this.translateWindowAction(action));
+            }
+        }
     }
 
     getOpenWindowSummaries(): Array<{ windowId: string; processAppId: string; appDefId: string; title: string; state: WindowState; icon?: string }> {
@@ -735,19 +822,21 @@ class WindowManager {
         prompt.className = 'console-prompt';
         prompt.textContent = '> ';
 
-        const input = document.createElement('input');
+        const input = document.createElement(String('sl-input')) as HTMLElement & { value: string };
         input.className = 'console-input';
-        input.type = 'text';
-        input.spellcheck = false;
-        input.autocomplete = 'off';
+        applyNativeTheme(input);
+        input.setAttribute('size', 'small');
+        input.setAttribute('label', 'Console input');
+        input.setAttribute('spellcheck', 'false');
+        input.setAttribute('autocomplete', 'off');
 
         inputLine.appendChild(prompt);
         inputLine.appendChild(input);
         content.appendChild(output);
         content.appendChild(inputLine);
 
-        input.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
+        input.addEventListener('keydown', (e: KeyboardEvent) => {
+            if (e.key === 'Enter' && !e.isComposing) {
                 const text = input.value;
                 input.value = '';
                 appendLine('> ' + text);
@@ -839,13 +928,15 @@ class WindowManager {
         if (!style) return;
         for (const [key, value] of Object.entries(style)) {
             if (value === undefined) continue;
-            if (key === 'className') { element.classList.add(value); continue; }
+            if (key === 'className') { element.classList.add(...value.split(/\s+/).filter(Boolean)); continue; }
+            if (key.startsWith('--')) { element.style.setProperty(key, value); continue; }
             if (key === 'flexDirection') element.style.display = 'flex';
             (element.style as any)[key] = value;
         }
     }
 
     private attachNodeEvents(element: HTMLElement, descriptor: WindowDescriptor, processAppId: string, node: WindowUiNode): void {
+        if (node.type === 'native') return;
         const events = (node as any).events as WindowUiEvent['type'][] | undefined;
         if (!events || !node.id) return;
 
@@ -905,7 +996,7 @@ class WindowManager {
         }
     }
 
-    private pruneChildBindings(windowId: string, parent: HTMLElement): void {
+    private pruneChildBindings(windowId: string, parent: HTMLElement, includeParent = true): void {
         const controlIds = new Set<string>();
         const collectIds = (el: HTMLElement) => {
             const id = el.dataset.controlId;
@@ -918,7 +1009,10 @@ class WindowManager {
                 }
             }
         };
-        collectIds(parent);
+        if (includeParent) collectIds(parent);
+        else for (const child of parent.children) {
+            if (child instanceof HTMLElement) collectIds(child);
+        }
         for (const [eventId, binding] of this.eventBindings.entries()) {
             if (binding.windowId === windowId && binding.controlId && controlIds.has(binding.controlId)) {
                 this.eventBindings.delete(eventId);

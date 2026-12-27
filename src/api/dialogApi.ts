@@ -61,10 +61,15 @@ export function registerDialogApi(kernel: Kernel): void {
 					...dialogOptions,
 				};
 
-				launcher.launchApplication({
+				void launcher.launchApplication({
 					app: pickerApp,
 					type: pickerApp.runtimeType,
 					fileArgs,
+				}).then(result => {
+					if (!result.success) dialogManager.cancel(dialogId);
+				}).catch(error => {
+					console.error('[Dialog] Failed to launch file picker:', error);
+					dialogManager.cancel(dialogId);
 				});
 
 				return { success: true, data: dialogId };

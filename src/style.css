@@ -7,6 +7,7 @@ body,
 }
 
 :root {
+	color-scheme: normal;
 	/* ── SentryOS Theme Tokens ─────────────────────────────── */
 	--sos-color-surface: rgba(10, 14, 20, 0.92);
 	--sos-color-surface-alt: rgba(255, 255, 255, 0.05);
@@ -63,6 +64,131 @@ body {
 	width: 100%;
 	height: 100%;
 	overflow: hidden;
+}
+
+/* ── Shell Chrome Slots ─────────────────────────────────── */
+.shell-slot {
+	position: absolute;
+	left: 0;
+	right: 0;
+	pointer-events: none;
+	z-index: 9000;
+}
+
+.shell-slot > * {
+	pointer-events: auto;
+}
+
+.shell-slot-status-bar {
+	top: 0;
+	height: 28px;
+	z-index: 9100;
+}
+
+.shell-slot-chrome-top {
+	top: 0;
+	height: 32px;
+	z-index: 9050;
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	padding: 0 12px;
+	gap: 8px;
+}
+
+.shell-slot-taskbar {
+	bottom: 0;
+	z-index: 9000;
+}
+
+.shell-slot-chrome-bottom {
+	bottom: 0;
+	z-index: 8990;
+}
+
+.shell-slot-system-tray {
+	bottom: 0;
+	right: 0;
+	width: auto;
+	left: auto;
+	z-index: 9010;
+}
+
+.shell-slot-chrome-side {
+	top: 0;
+	bottom: 0;
+	right: 0;
+	width: 48px;
+	left: auto;
+	z-index: 8980;
+}
+
+/* ── Mode: Mobile Native ────────────────────────────────── */
+.desktop-shell.is-mode-mobile-native .shell-slot-status-bar {
+	display: block !important;
+}
+
+.desktop-shell.is-mode-mobile-native .desktop-taskbar {
+	border-radius: 0;
+}
+
+.desktop-shell.is-mode-mobile-native .shell-chrome-status-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	height: 100%;
+	padding: 0 16px;
+	background: rgba(0, 0, 0, 0.85);
+	color: #fff;
+	font-size: 12px;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+}
+
+.desktop-shell.is-mode-mobile-native .shell-chrome-status-bar-icons {
+	display: flex;
+	gap: 6px;
+	opacity: 0.9;
+}
+
+/* ── Taskbar tray chrome (battery, power, etc.) ─────────── */
+.shell-chrome-battery {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 0 6px;
+	font-size: 12px;
+	color: var(--sos-color-text-secondary, rgba(255, 255, 255, 0.7));
+	flex-shrink: 0;
+}
+
+.shell-chrome-power-btn {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 32px;
+	height: 32px;
+	border: none;
+	border-radius: 10px;
+	background: transparent;
+	color: var(--sos-color-text-secondary, rgba(255, 255, 255, 0.6));
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: color 0.15s, background 0.15s;
+}
+
+.shell-chrome-power-btn:hover {
+	color: var(--sos-color-text, #f4f7fb);
+	background: var(--sos-color-surface-hover, rgba(255, 255, 255, 0.1));
+}
+
+.shell-chrome-power-btn:active {
+	transform: scale(0.94);
+}
+
+/* ── Mode: Browser ────────────────────────────────────────── */
+.desktop-shell.is-mode-browser .desktop-window-layer {
+	padding: 12px;
 }
 
 .desktop-wallpaper {
@@ -496,6 +622,158 @@ body {
 	overflow-y: auto;
 }
 
+sl-button.sentry-compat-control::part(base) {
+	background: var(--sentry-control-background, var(--sl-color-neutral-0));
+	color: var(--sentry-control-color, var(--sl-color-neutral-700));
+	border: var(--sentry-control-border, 1px solid var(--sl-color-neutral-300));
+	border-radius: var(--sentry-control-radius, var(--sl-border-radius-medium));
+	padding: var(--sentry-control-padding, 6px 12px);
+	font-size: inherit;
+	font-family: inherit;
+	font-weight: inherit;
+	line-height: inherit;
+	min-height: 28px;
+}
+
+sl-button.sentry-compat-control:hover::part(base) {
+	filter: brightness(1.12);
+}
+
+sl-button.sentry-compat-control::part(label) {
+	white-space: inherit;
+}
+
+sl-input.sentry-compat-control::part(form-control-label),
+sl-textarea.sentry-compat-control::part(form-control-label),
+sl-select.sentry-compat-control::part(form-control-label) {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+}
+
+sl-input.sentry-compat-control::part(base),
+sl-textarea.sentry-compat-control::part(base),
+sl-select.sentry-compat-control::part(combobox) {
+	background: var(--sentry-control-background, var(--sl-input-background-color));
+	border: var(--sentry-control-border, 1px solid var(--sl-input-border-color));
+	border-radius: var(--sentry-control-radius, var(--sl-input-border-radius-medium));
+}
+
+sl-input.sentry-compat-control::part(input),
+sl-textarea.sentry-compat-control::part(textarea),
+sl-select.sentry-compat-control::part(display-input) {
+	color: var(--sentry-control-color, var(--sl-input-color));
+	padding: var(--sentry-control-padding, 0 var(--sl-input-spacing-medium));
+	font: inherit;
+}
+
+sl-checkbox.sentry-compat-control::part(label) {
+	color: var(--sentry-control-color, inherit);
+}
+
+sl-card.sentry-compat-control::part(base) {
+	background: var(--sentry-control-background, var(--sl-panel-background-color));
+	border: var(--sentry-control-border, 1px solid var(--sl-panel-border-color));
+	border-radius: var(--sentry-control-radius, var(--sl-border-radius-medium));
+}
+
+sl-card.sentry-compat-control::part(body) {
+	display: flex;
+	padding: var(--sentry-control-padding, 14px);
+}
+
+sl-badge.sentry-compat-control::part(base) {
+	background: var(--sentry-control-background, var(--sl-color-neutral-100));
+	color: var(--sentry-control-color, var(--sl-color-neutral-700));
+	border: var(--sentry-control-border, 0);
+	border-radius: var(--sentry-control-radius, 4px);
+	padding: var(--sentry-control-padding, 2px 8px);
+	font: inherit;
+}
+
+sl-divider.sentry-compat-control {
+	--spacing: 4px 0;
+	--color: var(--sos-color-border);
+}
+
+.settings-container {
+	display: block;
+	container-type: inline-size;
+	height: 100%;
+}
+
+.settings-layout {
+	height: 100%;
+	min-height: 0;
+}
+
+.settings-sidebar {
+	flex: 0 0 170px;
+	flex-direction: column;
+	gap: 2px;
+	min-height: 0;
+	padding: 14px 10px;
+	overflow: auto;
+	border-right: 1px solid rgba(255, 255, 255, 0.08);
+	background: rgba(255, 255, 255, 0.02);
+}
+
+.settings-nav-button {
+	--sentry-control-padding: 10px 14px;
+	--sentry-control-radius: 10px;
+	flex: 0 0 auto;
+	font-size: 13px;
+}
+
+.settings-nav-button::part(base) {
+	width: 100%;
+	justify-content: flex-start;
+}
+
+.settings-content {
+	flex: 1;
+	flex-direction: column;
+	min-width: 0;
+	min-height: 0;
+	padding: 20px;
+	overflow: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*, *::before, *::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}
+
+@container (max-width: 559px) {
+	.settings-layout {
+		flex-direction: column;
+	}
+
+	.settings-sidebar {
+		flex: 0 0 auto;
+		flex-direction: row;
+		min-width: 0;
+		padding: 6px 8px;
+		overflow-x: auto;
+		overflow-y: hidden;
+		border-right: 0;
+		border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+	}
+
+	.settings-nav-button {
+		--sentry-control-padding: 6px 10px;
+		--sentry-control-radius: 8px;
+		font-size: 12px;
+		white-space: nowrap;
+	}
+}
+
 .desktop-taskbar {
 	position: absolute;
 	left: 18px;
@@ -503,7 +781,7 @@ body {
 	bottom: 18px;
 	height: 64px;
 	display: grid;
-	grid-template-columns: 44px 1fr 96px;
+	grid-template-columns: 44px 1fr auto;
 	gap: 14px;
 	align-items: center;
 	padding: 10px 14px;
@@ -630,6 +908,8 @@ body {
 	align-items: center;
 	gap: 10px;
 	min-width: 0;
+	margin-block: -20px;
+	padding-block: 20px;
 	overflow-x: auto;
 	scrollbar-width: none;
 }
@@ -641,6 +921,7 @@ body {
 .desktop-taskbar-app {
 	position: relative;
 	display: flex;
+	flex: 0 0 44px;
 	align-items: center;
 	justify-content: center;
 	width: 44px;
@@ -654,9 +935,10 @@ body {
 	transition: background 0.18s ease, transform 0.18s ease, opacity 0.2s ease, box-shadow 0.18s ease;
 }
 
-.desktop-taskbar-app:hover {
+.desktop-taskbar-app:hover,
+.desktop-taskbar-app:focus-visible {
 	background: var(--sos-color-surface-hover);
-	transform: translateY(-3px);
+	transform: translateY(-12px);
 	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
 }
 
@@ -769,12 +1051,34 @@ body {
 }
 
 .desktop-taskbar-clock {
-	justify-self: end;
 	font-size: 15px;
 	font-variant-numeric: tabular-nums;
 	color: var(--sos-color-text);
 	opacity: 0.88;
 	user-select: none;
+	flex-shrink: 0;
+}
+
+.desktop-taskbar-tray {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 10px;
+	min-width: 0;
+}
+
+.shell-chrome-tray-icons {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-shrink: 0;
+}
+
+.shell-chrome-tray-icon {
+	opacity: 0.85;
+	cursor: default;
+	font-size: 14px;
+	line-height: 1;
 }
 
 .desktop-start-panel {
@@ -1332,12 +1636,32 @@ body {
 
 .console-input {
 	flex: 1;
+	min-width: 0;
+	--sl-input-height-small: 28px;
+}
+
+.console-input::part(form-control-label) {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+}
+
+.console-input::part(base) {
 	background: transparent;
-	border: none;
-	outline: none;
+	border: 0;
+	box-shadow: none;
+}
+
+.console-input:focus-within::part(base) {
+	box-shadow: 0 0 0 2px var(--sos-color-border-focus);
+}
+
+.console-input::part(input) {
+	padding: 0;
 	color: var(--sos-color-text);
-	font-family: inherit;
-	font-size: inherit;
+	font: inherit;
 	caret-color: var(--sos-color-accent);
 }
 
@@ -1582,6 +1906,8 @@ body {
 	display: flex;
 	align-items: center;
 	justify-content: center;
+	box-sizing: border-box;
+	padding: 12px;
 	background: rgba(0, 0, 0, 0);
 	pointer-events: auto;
 	opacity: 0;
@@ -1602,8 +1928,10 @@ body {
 	flex-direction: column;
 	align-items: center;
 	gap: 10px;
-	width: 380px;
-	max-height: 85vh;
+	box-sizing: border-box;
+	width: min(380px, 100%);
+	max-height: 100%;
+	min-height: 0;
 	padding: 28px 24px 22px;
 	border-radius: 18px;
 	background: var(--sos-color-surface);
@@ -1613,6 +1941,13 @@ body {
 	overflow-y: auto;
 	transform: scale(0.92);
 	transition: transform 0.2s ease;
+}
+
+.app-installer-dialog > * {
+	flex-shrink: 0;
+	box-sizing: border-box;
+	max-width: 100%;
+	overflow-wrap: anywhere;
 }
 
 .app-installer-backdrop.is-visible .app-installer-dialog {
@@ -1701,13 +2036,27 @@ body {
 	gap: 3px;
 }
 
+.app-installer-perms-note {
+	font-size: 11px;
+	color: var(--sos-color-text-secondary);
+	margin-bottom: 6px;
+}
+
 .app-installer-perms-list li {
 	font-size: 12px;
 	color: var(--sos-color-text);
 	padding: 3px 6px;
 	background: var(--sos-color-surface-hover);
 	border-radius: 5px;
-	font-family: monospace;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	overflow-wrap: anywhere;
+}
+
+.app-installer-perms-list code {
+	font-size: 11px;
+	color: var(--sos-color-text-secondary);
 }
 
 .app-installer-no-perms {

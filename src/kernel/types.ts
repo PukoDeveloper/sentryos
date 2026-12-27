@@ -27,6 +27,9 @@ type ProcessError =
     | 'MaxInstancesReached'
     | 'ParentNotFound'
     | 'NotFound'
+    | 'SuspendUnsupported'
+    | 'ProcessNotReady'
+    | 'ProcessBusy'
     | 'UnknownError';
 
 type ProcessResult = {

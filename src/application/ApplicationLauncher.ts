@@ -13,6 +13,7 @@ export interface LaunchContext {
   callerAppId?: string;
   /** 啟動時傳入的檔案資訊，若存在則在腳本執行後以 onFileOpen 回呼傳遞。 */
   fileArgs?: Record<string, unknown>;
+  parentPid?: number;
 }
 
 export class ApplicationLauncher {
@@ -43,6 +44,11 @@ export class ApplicationLauncher {
     const proc = this.processManager.getByProcessAppId(processAppId);
     if (!proc) return;
 
+    for (const childPid of Array.from(proc.children)) {
+      const child = this.processManager.get(childPid);
+      if (child) this.terminateApplication(child.processAppId, `Parent PID ${proc.pid} terminated`);
+    }
+
     const appDef = this.appManager.get(proc.appDefId);
     const appName = appDef?.name ?? proc.appDefId;
 
@@ -58,7 +64,7 @@ export class ApplicationLauncher {
     // Close all windows owned by this process
     const windowIds = this.windowManager.getWindowsByProcess(processAppId);
     for (const wid of windowIds) {
-      try { this.windowManager.closeWindow(processAppId, wid); } catch (err) { console.warn('[Launcher] closeWindow failed (may already be gone):', err); }
+      try { this.windowManager.closeWindow(processAppId, wid, true); } catch (err) { console.warn('[Launcher] closeWindow failed (may already be gone):', err); }
     }
     this.windowManager.cleanupProcess(processAppId);
 
@@ -97,21 +103,83 @@ export class ApplicationLauncher {
   private dispatchFileOpenToApp(appDefId: string, fileArgs: Record<string, unknown>): void {
     const processes = this.processManager.getByApp(appDefId);
     for (const proc of processes) {
-      if (proc.status === 'running') {
+      if (proc.status === 'running' || proc.status === 'suspended') {
         this.runtimeRegistry.getForPid(proc.pid).dispatchFileOpen(proc.processAppId, fileArgs);
         return;
       }
     }
   }
 
-  async launchApplication(context: LaunchContext): Promise<void> {
-    const { app, type, callerAppId, fileArgs } = context;
+  async launchApplication(context: LaunchContext): Promise<{ success: boolean; pid?: number; error?: string }> {
+    const { app, type, callerAppId, fileArgs, parentPid } = context;
     const caller = callerAppId ?? this.userAppId;
     if (!app.appId) {
-      return;
+      return { success: false, error: 'AppNotFound' };
+    }
+    const engine = app.engine ?? DEFAULT_ENGINE;
+    const runtime = this.runtimeRegistry.get(engine);
+    if (!runtime) {
+      this.systemAlert.show({ code: 'APP_LAUNCH_FAILED', detail: `${app.name}: Runtime '${engine}' is unavailable` });
+      return { success: false, error: 'RuntimeNotFound' };
     }
 
-    const launch = this.processManager.launch(caller, app.appId, { type });
+    if (app.localFiles && !this.kernel.get('catalogApps').includes(app)) {
+      return { success: false, error: 'ApplicationChanged' };
+    }
+
+    let code: string | ArrayBuffer;
+    let sourceUrl = app.mainPath;
+    if (app.verifiedCoreSource !== undefined) {
+      code = app.verifiedCoreSource;
+    } else if (app.localFiles) {
+      if (!Object.prototype.hasOwnProperty.call(app.localFiles, 'main.js')) {
+        return { success: false, error: 'FetchFailed' };
+      }
+      code = app.localFiles['main.js'];
+    } else {
+      let source: Response;
+      try {
+        source = await fetch(app.mainPath, import.meta.env.DEV ? { cache: 'no-store' } : undefined);
+      } catch (err) {
+        bios.log('PROC', 'ERROR', `Failed to fetch main script: ${app.mainPath}`);
+        this.systemAlert.show({ code: 'APP_FETCH_FAILED', detail: app.name });
+        return { success: false, error: 'FetchFailed' };
+      }
+
+      if (!source.ok) {
+        bios.log('PROC', 'ERROR', `HTTP ${source.status} fetching ${app.mainPath}`);
+        this.systemAlert.show({ code: 'APP_FETCH_FAILED', detail: `${app.name} (HTTP ${source.status})` });
+        return { success: false, error: 'FetchFailed' };
+      }
+
+      try {
+        sourceUrl = source.url || app.mainPath;
+        code = app.entryFormat === 'binary' ? await source.arrayBuffer() : await source.text();
+      } catch (err) {
+        this.systemAlert.show({ code: 'APP_LAUNCH_FAILED', detail: `${app.name}: source read failed` });
+        return { success: false, error: 'FetchFailed' };
+      }
+    }
+
+    try {
+      if (!await this.kernel.resolve('appConsent').ensure(app, sourceUrl, {
+        entry: code,
+        dependencies: JSON.stringify([[], []]),
+      }, caller === this.userAppId)) {
+        this.systemMonitor.recordDiagnostic('ConsentDenied');
+        return { success: false, error: 'ConsentDenied' };
+      }
+    } catch (error) {
+      bios.log('PROC', 'ERROR', `Permission review failed for ${app.name}: ${String(error)}`);
+      this.systemAlert.show({ code: 'APP_LAUNCH_FAILED', detail: `${app.name}: permission review failed` });
+      return { success: false, error: 'ConsentUnavailable' };
+    }
+
+    if (app.localFiles && !this.kernel.get('catalogApps').includes(app)) {
+      return { success: false, error: 'ApplicationChanged' };
+    }
+
+    const launch = this.processManager.launch(caller, app.appId, { type, parentPid });
     if (!launch.success || typeof launch.data !== 'number') {
       if (launch.error === 'MaxInstancesReached') {
         this.focusExistingInstance(app.appId);
@@ -126,46 +194,59 @@ export class ApplicationLauncher {
         bios.log('PROC', 'ERROR', `Failed to launch ${app.name}: ${launch.error ?? 'UnknownError'}`);
         this.systemAlert.show({ code: 'APP_LAUNCH_FAILED', detail: `${app.name}: ${launch.error ?? 'UnknownError'}` });
       }
-      return;
+      return { success: false, error: launch.error ?? 'UnknownError' };
     }
 
     const pid = launch.data;
     const proc = this.processManager.get(pid);
     if (!proc) {
       bios.log('PROC', 'ERROR', `Process not found after launch: PID ${pid}`);
-      return;
+      return { success: false, error: 'ProcessNotFound' };
     }
 
-    // Resolve the runtime engine for this application
-    const engine = app.engine ?? DEFAULT_ENGINE;
-    const runtime = this.runtimeRegistry.get(engine) ?? this.runtimeRegistry.getDefault();
     this.runtimeRegistry.bindProcess(pid, proc.processAppId, engine);
 
     this.systemMonitor.recordProcessLaunch(proc.pid, proc.appDefId, proc.processAppId, proc.type);
 
-    let source: Response;
-    try {
-      source = await fetch(app.mainPath);
-    } catch (err) {
-      bios.log('PROC', 'ERROR', `Failed to fetch main script: ${app.mainPath}`);
-      this.systemAlert.show({ code: 'APP_FETCH_FAILED', detail: app.name });
-      this.terminateApplication(proc.processAppId, `Fetch error: ${app.mainPath}`);
-      return;
-    }
-
-    if (!source.ok) {
-      bios.log('PROC', 'ERROR', `HTTP ${source.status} fetching ${app.mainPath}`);
-      this.systemAlert.show({ code: 'APP_FETCH_FAILED', detail: `${app.name} (HTTP ${source.status})` });
-      this.terminateApplication(proc.processAppId, `HTTP ${source.status}: ${app.mainPath}`);
-      return;
-    }
-
-    const code = await source.text();
+    proc.sourceUrl = sourceUrl;
+    if (!this.processManager.get(pid)) return { success: false, error: 'ProcessNotFound' };
 
     // Library type: cache source code, register manifest commands, no runtime execution needed
     if (type === 'Library') {
+      if (typeof code !== 'string') {
+        this.terminateApplication(proc.processAppId, 'Binary library sources are not supported');
+        return { success: false, error: 'UnsupportedEntryFormat' };
+      }
       const libraryId = app.packageName + '/' + app.name;
-      this.environmentManager.registerLibrary(libraryId, code);
+      const variants: Array<[string, string]> = [];
+      try {
+        for (const [variantEngine, path] of Object.entries(app.libraryVariants ?? {})) {
+          const response = await fetch(path);
+          if (!response.ok) throw new Error(`HTTP ${response.status}: ${path}`);
+          variants.push([variantEngine, await response.text()]);
+        }
+      } catch (err) {
+        this.terminateApplication(proc.processAppId, `Failed to fetch library variant: ${String(err)}`);
+        return { success: false, error: 'FetchFailed' };
+      }
+      if (!this.processManager.get(pid)) return { success: false, error: 'ProcessNotFound' };
+      try {
+        if (!await this.kernel.resolve('appConsent').ensure(app, sourceUrl, {
+          entry: code,
+          dependencies: JSON.stringify(variants),
+        }, caller === this.userAppId)) {
+          this.terminateApplication(proc.processAppId, 'Library source consent denied');
+          return { success: false, error: 'ConsentDenied' };
+        }
+      } catch (error) {
+        this.terminateApplication(proc.processAppId, `Library permission review failed: ${String(error)}`);
+        this.systemAlert.show({ code: 'APP_LAUNCH_FAILED', detail: `${app.name}: permission review failed` });
+        return { success: false, error: 'ConsentUnavailable' };
+      }
+      this.environmentManager.registerLibrary(libraryId, code, engine);
+      for (const [variantEngine, variantCode] of variants) {
+        this.environmentManager.registerLibrary(libraryId, variantCode, variantEngine);
+      }
       bios.log('BOOT', 'INFO', `Library registered: ${libraryId}`);
 
       // Register commands declared in manifest (no need to execute code)
@@ -188,7 +269,42 @@ export class ApplicationLauncher {
         appDefId: proc.appDefId,
         type: proc.type,
       });
-      return;
+      return { success: true, pid };
+    }
+
+    if (typeof code !== 'string' && !runtime.executeBinary) {
+      this.terminateApplication(proc.processAppId, `Runtime '${engine}' does not support binary entry points`);
+      return { success: false, error: 'UnsupportedEntryFormat' };
+    }
+
+    if (typeof code === 'string' && runtime.prepareModules) {
+      let prepared: RuntimeResult<string>;
+      try {
+        prepared = await runtime.prepareModules(pid, code, app.entryPath);
+      } catch (err) {
+        this.terminateApplication(proc.processAppId, `Module preparation failed: ${String(err)}`);
+        return { success: false, error: 'RuntimeError' };
+      }
+      if (!this.processManager.get(pid)) return { success: false, error: 'ProcessNotFound' };
+      if (!prepared.success) {
+        const errorDetail = this.formatError(prepared.data ?? prepared.error);
+        this.systemAlert.show({ code: 'APP_CRASHED', detail: app.name });
+        this.terminateApplication(proc.processAppId, `Module preparation error: ${errorDetail}`);
+        return { success: false, error: prepared.error ?? 'RuntimeError' };
+      }
+      try {
+        if (!await this.kernel.resolve('appConsent').ensure(app, sourceUrl, {
+          entry: code,
+          dependencies: prepared.data ?? '',
+        }, caller === this.userAppId)) {
+          this.terminateApplication(proc.processAppId, 'Application dependency consent denied');
+          return { success: false, error: 'ConsentDenied' };
+        }
+      } catch (error) {
+        this.terminateApplication(proc.processAppId, `Dependency permission review failed: ${String(error)}`);
+        this.systemAlert.show({ code: 'APP_LAUNCH_FAILED', detail: `${app.name}: permission review failed` });
+        return { success: false, error: 'ConsentUnavailable' };
+      }
     }
 
     // Console type: auto-create console window before running code
@@ -212,12 +328,20 @@ export class ApplicationLauncher {
       this.consoleControllers.set(proc.processAppId, controller);
     }
 
-    const executed = runtime.execute(pid, code, undefined, app.entryPath);
+    let executed: RuntimeResult<unknown>;
+    try {
+      executed = typeof code === 'string'
+        ? runtime.execute(pid, code, undefined, app.entryPath)
+        : runtime.executeBinary!(pid, code, undefined, app.entryPath);
+    } catch (err) {
+      this.terminateApplication(proc.processAppId, `Runtime execution failed: ${String(err)}`);
+      return { success: false, error: 'RuntimeError' };
+    }
     if (!executed.success) {
       const errorDetail = this.formatError(executed.data ?? executed.error);
       this.systemAlert.show({ code: 'APP_CRASHED', detail: app.name });
       this.terminateApplication(proc.processAppId, `Runtime error: ${errorDetail}`);
-      return;
+      return { success: false, error: executed.error ?? 'RuntimeError' };
     }
 
     // Dispatch file-open callback if launched with file arguments
@@ -231,6 +355,7 @@ export class ApplicationLauncher {
       appDefId: proc.appDefId,
       type: proc.type,
     });
+    return { success: true, pid };
   }
 
   onWindowUiEvent(event: WindowUiEvent): void {

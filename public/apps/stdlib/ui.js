@@ -1,6 +1,6 @@
 // ── SentryOS UI Library (stdlib-ui) ─────────────────────────
 // 提供 patch-based 狀態管理與高階元件建構器，簡化 Window 應用程式開發。
-// 載入方式: OS.loadLibrary('stdlib/UI Utils')
+// 載入方式: OS.env.loadLibrary('stdlib/UI Utils')
 //
 // 需要權限: env.library.load, window.create
 // 若權限不足將在 globalThis.UI 上提供錯誤訊息而非正常 API。
@@ -17,13 +17,28 @@
   }
 
   // ── 事件派發 ────────────────────────────────────────────────
+  function normalizeNativeEvent(event) {
+    if (nativeControls) {
+      if (event.type === 'sl-input' || event.type === 'sl-change') event.type = 'change';
+      else if (event.type === 'sl-focus') event.type = 'focus';
+      else if (event.type === 'sl-blur') event.type = 'blur';
+    }
+    return event;
+  }
+
   var originalHandler = globalThis.onWindowEvent;
   globalThis.onWindowEvent = function (event) {
     // Route to the correct app's handler registry
     for (var i = 0; i < _apps.length; i++) {
+      if (event.windowId && _apps[i].windowId !== event.windowId) continue;
       var handler = _apps[i].handlers[event.controlId];
       if (handler) {
-        handler(event);
+        handler(normalizeNativeEvent(event));
+        return;
+      }
+      var fallbackHandler = _fallbackHandlers[event.controlId];
+      if (fallbackHandler) {
+        fallbackHandler(normalizeNativeEvent(event));
         return;
       }
     }
@@ -84,7 +99,7 @@
     var handlers = {};
     var allocId = makeAllocId();
 
-    var appEntry = { handlers: handlers };
+    var appEntry = { windowId: windowId, handlers: handlers };
     _apps.push(appEntry);
 
     var app = {
@@ -157,6 +172,7 @@
 
   var _fallbackHandlers = {};
   var _fallbackAllocId = makeAllocId();
+  var nativeControls = false;
 
   function resolveCtx(app) {
     if (app && app._handlers) {
@@ -165,11 +181,12 @@
     return { handlers: _fallbackHandlers, allocId: function() { return _fallbackAllocId(); } };
   }
 
-  // Re-wire onWindowEvent fallback to also check _fallbackHandlers
-  _apps.push({ handlers: _fallbackHandlers });
-
   globalThis.UI = {
     createApp: createApp,
+    useNativeComponents: function () {
+      if (typeof OS.ui.native !== 'function') throw new Error('stdlib/UI Utils: native UI is not available');
+      nativeControls = true;
+    },
 
     // ── Layout ───────────────────────────────────────────────
 
@@ -309,6 +326,13 @@
           if (event.type === 'contextmenu' && options.onContextMenu) options.onContextMenu(event);
         };
       }
+      if (nativeControls) {
+        var nativeEvents = [];
+        if (options.onClick) nativeEvents.push('click');
+        if (options.onDblClick) nativeEvents.push('dblclick');
+        if (options.onContextMenu) nativeEvents.push('contextmenu');
+        return OS.ui.native('button', { id: id, text: text, style: options.style, compat: true, events: nativeEvents });
+      }
       var node = OS.ui.button(text, options.style, id);
       var extraEvents = [];
       if (options.onDblClick) extraEvents.push('dblclick');
@@ -323,11 +347,22 @@
       var id = options.id || ctx.allocId();
       if (options.onChange || options.onSubmit || options.onFocus || options.onBlur) {
         ctx.handlers[id] = function (event) {
-          if (event.type === 'change' && options.onChange) options.onChange(event.value, event);
+          if ((event.type === 'change' || event.type === 'sl-input') && options.onChange) options.onChange(event.value, event);
           if (event.type === 'submit' && options.onSubmit) options.onSubmit(event.value, event);
-          if (event.type === 'focus' && options.onFocus) options.onFocus(event);
-          if (event.type === 'blur' && options.onBlur) options.onBlur(event);
+          if ((event.type === 'focus' || event.type === 'sl-focus') && options.onFocus) options.onFocus(event);
+          if ((event.type === 'blur' || event.type === 'sl-blur') && options.onBlur) options.onBlur(event);
         };
+      }
+      if (nativeControls) {
+        var attrs = { label: options.label || options.placeholder || 'Input' };
+        if (options.value !== undefined) attrs.value = String(options.value);
+        if (options.placeholder !== undefined) attrs.placeholder = options.placeholder;
+        var nativeEvents = [];
+        if (options.onChange) nativeEvents.push('sl-input');
+        if (options.onSubmit) nativeEvents.push('submit');
+        if (options.onFocus) nativeEvents.push('sl-focus');
+        if (options.onBlur) nativeEvents.push('sl-blur');
+        return OS.ui.native('input', { id: id, attributes: attrs, style: options.style, compat: true, events: nativeEvents });
       }
       var node = OS.ui.input(options.value, options.placeholder, options.style, id);
       var extraEvents = [];
@@ -343,12 +378,28 @@
       var id = options.id || ctx.allocId();
       if (options.onChange || options.onFocus || options.onBlur) {
         ctx.handlers[id] = function (event) {
-          if (event.type === 'change') options.onChange && options.onChange(event.value, event);
-          if (event.type === 'focus') options.onFocus && options.onFocus(event);
-          if (event.type === 'blur') options.onBlur && options.onBlur(event);
+          if (event.type === 'change' || event.type === 'sl-input') options.onChange && options.onChange(event.value, event);
+          if (event.type === 'focus' || event.type === 'sl-focus') options.onFocus && options.onFocus(event);
+          if (event.type === 'blur' || event.type === 'sl-blur') options.onBlur && options.onBlur(event);
         };
       }
-      return OS.ui.textarea(options.value, options.placeholder, options.rows, options.style, id);
+      if (nativeControls) {
+        var attrs = { label: options.label || options.placeholder || 'Text' };
+        if (options.value !== undefined) attrs.value = String(options.value);
+        if (options.placeholder !== undefined) attrs.placeholder = options.placeholder;
+        if (options.rows !== undefined) attrs.rows = options.rows;
+        var nativeEvents = [];
+        if (options.onChange) nativeEvents.push('sl-input');
+        if (options.onFocus) nativeEvents.push('sl-focus');
+        if (options.onBlur) nativeEvents.push('sl-blur');
+        return OS.ui.native('textarea', { id: id, attributes: attrs, style: options.style, compat: true, events: nativeEvents });
+      }
+      var node = OS.ui.textarea(options.value, options.placeholder, options.rows, options.style, id);
+      var extraEvents = [];
+      if (options.onFocus) extraEvents.push('focus');
+      if (options.onBlur) extraEvents.push('blur');
+      if (extraEvents.length > 0) node.events = extraEvents;
+      return node;
     },
 
     checkbox: function (options) {
@@ -357,6 +408,12 @@
       var id = options.id || ctx.allocId();
       if (options.onChange) {
         ctx.handlers[id] = function (event) { options.onChange(event.value, event); };
+      }
+      if (nativeControls) {
+        return OS.ui.native('checkbox', {
+          id: id, text: options.label || '', attributes: { checked: !!options.checked },
+          style: options.style, compat: true, events: options.onChange ? ['sl-change'] : [],
+        });
       }
       return OS.ui.checkbox(options.checked, options.label, options.style, id);
     },
@@ -367,6 +424,18 @@
       var id = options.id || ctx.allocId();
       if (options.onChange) {
         ctx.handlers[id] = function (event) { options.onChange(event.value, event); };
+      }
+      if (nativeControls) {
+        var attrs = { label: options.label || options.placeholder || 'Select' };
+        if (options.value !== undefined) attrs.value = String(options.value);
+        if (options.placeholder !== undefined) attrs.placeholder = options.placeholder;
+        var children = (options.options || []).map(function (option) {
+          return OS.ui.native('option', { text: option.label, attributes: { value: String(option.value) } });
+        });
+        return OS.ui.native('select', {
+          id: id, attributes: attrs, children: children, style: options.style, compat: true,
+          events: options.onChange ? ['sl-change'] : [],
+        });
       }
       return OS.ui.select(options.options || [], options.value, options.style, id);
     },
@@ -379,11 +448,18 @@
     },
 
     separator: function (style, id) {
+      if (nativeControls) return OS.ui.native('divider', { id: id, style: style, compat: true });
       return OS.ui.separator(style, id);
     },
 
     progress: function (value, options) {
       options = options || {};
+      if (nativeControls) {
+        var style = {};
+        if (options.style) for (var key in options.style) style[key] = options.style[key];
+        if (options.color) style['--indicator-color'] = options.color;
+        return OS.ui.native('progress-bar', { id: options.id, attributes: { value: value }, style: style, compat: true });
+      }
       return OS.ui.progress(value, options.color, options.style, options.id);
     },
 
@@ -418,6 +494,9 @@
       } else {
         if (styleOrOptions) for (var k in styleOrOptions) s[k] = styleOrOptions[k];
       }
+      if (nativeControls && !events) {
+        return OS.ui.native('card', { id: id, children: children, style: s, compat: true });
+      }
       return OS.ui.panel(children, s, id, events);
     },
 
@@ -429,6 +508,7 @@
         background: 'rgba(255,255,255,0.05)',
       };
       if (style) for (var k in style) s[k] = style[k];
+      if (nativeControls) return OS.ui.native('badge', { text: text, style: s, compat: true });
       return OS.ui.label(text, s);
     },
 
@@ -488,7 +568,10 @@
               if (event.type === 'click') options.onSwitch(tab.key);
             };
           }
-          tabButtons.push(OS.ui.button(tab.label, isActive ? activeTabStyle : defaultTabStyle, id));
+          var tabStyle = isActive ? activeTabStyle : defaultTabStyle;
+          tabButtons.push(nativeControls
+            ? OS.ui.native('button', { id: id, text: tab.label, style: tabStyle, compat: true, events: options.onSwitch ? ['click'] : [] })
+            : OS.ui.button(tab.label, tabStyle, id));
         })(tabs[i]);
       }
 

@@ -6,12 +6,13 @@
 // 才會將 manifest URL 寫入 sys:app.js。
 //
 // 使用方式（QuickJS 應用程式端）：
-//   const res = OS.install.requestInstall('https://example.com/app/manifest.json');
+//   const res = OS.system.requestInstall('https://example.com/app/manifest.json');
 //   // res.success: 請求已送出，data.requestId 可用於識別結果
 //   // 結果透過 onDialogResult({ requestId, installed }) 回呼回傳
 
 import type { Kernel } from '../kernel/Kernel';
 import type { InstallerManifestInfo } from '../application/AppInstaller';
+import { inspectLocalApplication, installLocalApplication, uninstallLocalApplication } from '../application/LocalApplicationInstaller';
 
 export function registerInstallApi(kernel: Kernel): void {
     const runtimeRegistry = kernel.resolve('runtimeRegistry');
@@ -20,6 +21,56 @@ export function registerInstallApi(kernel: Kernel): void {
         const callerProcessAppId = process.processAppId;
 
         return {
+            inspectLocalApplication: (path: unknown) => inspectLocalApplication(kernel, callerProcessAppId, path),
+            requestLocalUninstall: (appId: unknown) => {
+                if (typeof appId !== 'string' || !/^[a-z0-9-]+$/.test(appId)) {
+                    return { success: false, error: 'InvalidApplicationId' };
+                }
+                const requestId = `uninstall_${crypto.randomUUID()}`;
+                void uninstallLocalApplication(kernel, callerProcessAppId, appId).then(result => {
+                    if (!kernel.resolve('processManager').getByProcessAppId(callerProcessAppId)) return;
+                    const delivered = runtimeRegistry.getForProcessAppId(callerProcessAppId).dispatchDialogResult(callerProcessAppId, {
+                        requestId,
+                        uninstalled: result.success,
+                        ...(result.success ? { appId: result.appId } : { error: result.error }),
+                    });
+                    if (!delivered.success) console.error('[installApi] Cannot deliver local uninstall result:', delivered.error);
+                }).catch(error => {
+                    console.error('[installApi] Local uninstall failed:', error);
+                    if (kernel.resolve('processManager').getByProcessAppId(callerProcessAppId)) {
+                        const delivered = runtimeRegistry.getForProcessAppId(callerProcessAppId).dispatchDialogResult(callerProcessAppId, {
+                            requestId, uninstalled: false, error: 'UninstallFailed',
+                        });
+                        if (!delivered.success) console.error('[installApi] Cannot deliver local uninstall failure:', delivered.error);
+                    }
+                });
+                return { success: true, data: { requestId } };
+            },
+            requestLocalInstall: (path: unknown) => {
+                if (typeof path !== 'string' || !path.startsWith('user:')) {
+                    return { success: false, error: 'InvalidPath' };
+                }
+                const requestId = `install_${crypto.randomUUID()}`;
+                void installLocalApplication(kernel, callerProcessAppId, path).then(result => {
+                    const active = kernel.resolve('processManager').getByProcessAppId(callerProcessAppId);
+                    if (!active) return;
+                    const delivered = runtimeRegistry.getForProcessAppId(callerProcessAppId).dispatchDialogResult(callerProcessAppId, {
+                        requestId,
+                        installed: result.success,
+                        ...(result.success ? { appId: result.appId, updated: result.updated } : { error: result.error }),
+                    });
+                    if (!delivered.success) console.error('[installApi] Cannot deliver local installation result:', delivered.error);
+                }).catch(error => {
+                    console.error('[installApi] Local installation failed:', error);
+                    const active = kernel.resolve('processManager').getByProcessAppId(callerProcessAppId);
+                    if (active) {
+                        runtimeRegistry.getForProcessAppId(callerProcessAppId).dispatchDialogResult(callerProcessAppId, {
+                            requestId, installed: false, error: 'InstallFailed',
+                        });
+                    }
+                });
+                return { success: true, data: { requestId } };
+            },
             /**
              * 請求安裝遠端應用程式。
              * @param manifestUrl manifest.json 的完整 URL
@@ -74,7 +125,7 @@ export function registerInstallApi(kernel: Kernel): void {
                     const result = await appInstaller.requestInstall(info);
 
                     // 4. Deliver result back to calling process
-                    dispatch(result.confirmed);
+                    dispatch(result.confirmed, result.error);
                 })();
 
                 return { success: true, data: { requestId } };

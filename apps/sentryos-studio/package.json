@@ -1,0 +1,14 @@
+{
+  "name": "sentryos-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "sentryos-studio": "./bin/cli.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test"
+  },
+  "files": ["dist", "src", "bin", "scripts", "README.md"]
+}

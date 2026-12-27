@@ -24,16 +24,21 @@ class AdapterRuntime extends BaseRuntime {
         if (proc.status !== 'running') return { success: false, error: 'ProcessNotRunning' };
 
         if (!this.sandboxes.has(pid)) {
-            const sandbox = this.adapter.createSandbox(pid);
-            this.sandboxes.set(pid, sandbox);
-            const state: BaseProcessState = {
-                inbox: [],
-                eventSubscriptions: new Map(),
-                entryPath: entryPath ?? null,
-            };
-            this.processStates.set(pid, state);
-            const apiSurface = this.buildApiSurface(proc);
-            this.adapter.injectGlobals(sandbox, apiSurface);
+            try {
+                const sandbox = this.adapter.createSandbox(pid);
+                this.sandboxes.set(pid, sandbox);
+                const state: BaseProcessState = {
+                    inbox: [],
+                    eventSubscriptions: new Map(),
+                    entryPath: entryPath ?? null,
+                };
+                this.processStates.set(pid, state);
+                const apiSurface = this.buildApiSurface(proc);
+                this.adapter.injectGlobals(sandbox, apiSurface);
+            } catch (err) {
+                this.destroyProcessRuntime(pid);
+                return { success: false, error: 'RuntimeError', data: err instanceof Error ? err.message : String(err) };
+            }
         }
 
         const sandbox = this.sandboxes.get(pid)!;
@@ -46,8 +51,8 @@ class AdapterRuntime extends BaseRuntime {
     }
 
     evaluateInContext(pid: number, code: string): RuntimeResult<unknown> {
+        if (!this.sandboxes.has(pid)) return { success: false, error: 'ProcessNotFound' };
         const sandbox = this.sandboxes.get(pid);
-        if (!sandbox) return { success: false, error: 'ProcessNotFound' };
 
         try {
             const result = this.adapter.execute(sandbox, code);
@@ -60,8 +65,9 @@ class AdapterRuntime extends BaseRuntime {
     // ── IRuntime: 程序生命週期 ───────────────────────────────
 
     destroyProcessRuntime(pid: number): void {
-        const sandbox = this.sandboxes.get(pid);
-        if (sandbox) {
+        this.clearDeferredHandlers(pid);
+        if (this.sandboxes.has(pid)) {
+            const sandbox = this.sandboxes.get(pid);
             try { this.adapter.destroy(sandbox); } catch (err) { console.warn('[AdapterRuntime] destroy failed:', err); }
             this.sandboxes.delete(pid);
         }
@@ -101,11 +107,11 @@ class AdapterRuntime extends BaseRuntime {
     // 使用 adapter.callHandler 直接呼叫沙箱中的全域函式，
     // 取代 BaseRuntime 預設的 JS 程式碼字串執行。
 
-    protected override invokeHandler(pid: number, handlerName: string, arg: unknown): RuntimeResult<unknown> {
+    protected override invokeHandler(pid: number, handlerName: string, ...args: unknown[]): RuntimeResult<unknown> {
+        if (!this.sandboxes.has(pid)) return { success: false, error: 'ProcessNotFound' };
         const sandbox = this.sandboxes.get(pid);
-        if (!sandbox) return { success: false, error: 'ProcessNotFound' };
         try {
-            const result = this.adapter.callHandler(sandbox, handlerName, arg);
+            const result = this.adapter.callHandler(sandbox, handlerName, ...args);
             return { success: true, data: this.normalizeReturnValue(result) };
         } catch (err) {
             return { success: false, error: 'RuntimeError', data: err instanceof Error ? err.message : String(err) };

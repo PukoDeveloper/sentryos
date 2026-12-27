@@ -65,6 +65,15 @@ export interface ProcessStats {
     byApp: { [appDefId: string]: { launched: number; terminated: number } };
 }
 
+export type DiagnosticCode = 'ExecutionBudgetExceeded' | 'GuestError' | 'PersistenceFailed' |
+    'StorageCorrupted' | 'ConsentDenied' | 'PermissionDenied';
+
+export interface DiagnosticRecord {
+    code: DiagnosticCode;
+    pid: number | null;
+    timestamp: number;
+}
+
 export interface SystemSnapshot {
     timestamp: number;
     uptime: number;
@@ -89,6 +98,7 @@ export interface SystemSnapshot {
         recentExecutions: Array<{ pid: number; duration: number; timestamp: number }>;
     };
     memory: MemorySnapshot;
+    diagnostics: DiagnosticRecord[];
 }
 
 export interface MemorySnapshot {
@@ -117,13 +127,17 @@ const MAX_RECENT_EVENTS = 200;
 const MAX_RECENT_API_CALLS = 200;
 const MAX_RECENT_EXECUTIONS = 100;
 const MAX_PROCESS_HISTORY = 500;
+const MAX_DIAGNOSTICS = 100;
 
 class SystemMonitor {
+    private readonly diagnostics: DiagnosticRecord[] = [];
     // ── Event tracking ──
     private eventEmitCounts = new Map<string, number>();
     private eventSubscriberCounts = new Map<string, number>();
     private eventLastEmitTime = new Map<string, number>();
-    private recentEvents: EventRecord[] = [];
+    private recentEvents: EventRecord[] = new Array(MAX_RECENT_EVENTS);
+    private recentEventsStart = 0;
+    private recentEventsCount = 0;
     private totalEmits = 0;
 
     // ── API call tracking ──
@@ -171,9 +185,12 @@ class SystemMonitor {
         this.totalEmits++;
         this.eventEmitCounts.set(event, (this.eventEmitCounts.get(event) ?? 0) + 1);
         this.eventLastEmitTime.set(event, now);
-        this.recentEvents.push({ event, emitterAppId: appId, timestamp: now });
-        if (this.recentEvents.length > MAX_RECENT_EVENTS) {
-            this.recentEvents.shift();
+        const index = (this.recentEventsStart + this.recentEventsCount) % MAX_RECENT_EVENTS;
+        this.recentEvents[index] = { event, emitterAppId: appId, timestamp: now };
+        if (this.recentEventsCount < MAX_RECENT_EVENTS) {
+            this.recentEventsCount++;
+        } else {
+            this.recentEventsStart = (this.recentEventsStart + 1) % MAX_RECENT_EVENTS;
         }
     }
 
@@ -207,7 +224,10 @@ class SystemMonitor {
 
     recordPermissionCheck(appId: string, permission: string, granted: boolean): void {
         this.permissionChecks++;
-        if (!granted) this.permissionDenied++;
+        if (!granted) {
+            this.permissionDenied++;
+            this.recordDiagnostic('PermissionDenied');
+        }
         let entry = this.permissionByApp.get(appId);
         if (!entry) {
             entry = { checks: 0, denied: 0, deniedPermissions: new Map() };
@@ -265,6 +285,11 @@ class SystemMonitor {
         if (this.executionDurations.length > MAX_RECENT_EXECUTIONS) {
             this.executionDurations.shift();
         }
+    }
+
+    recordDiagnostic(code: DiagnosticCode, pid: number | null = null): void {
+        this.diagnostics.push({ code, pid, timestamp: Date.now() });
+        if (this.diagnostics.length > MAX_DIAGNOSTICS) this.diagnostics.shift();
     }
 
     // ── Snapshot ─────────────────────────────────────────────
@@ -334,7 +359,7 @@ class SystemMonitor {
             uptime: now - this.bootTime,
             events: {
                 stats: eventStats,
-                recentEmits: [...this.recentEvents].reverse(),
+                recentEmits: this.getRecentEvents(MAX_RECENT_EVENTS),
                 totalEmits: this.totalEmits,
                 activeSubscriptions,
             },
@@ -362,6 +387,7 @@ class SystemMonitor {
                 recentExecutions: [...this.executionDurations].reverse(),
             },
             memory: this.buildMemorySnapshot(),
+            diagnostics: [...this.diagnostics].reverse(),
         };
     }
 
@@ -449,7 +475,11 @@ class SystemMonitor {
     }
 
     getRecentEvents(limit = 50): EventRecord[] {
-        return this.recentEvents.slice(-limit).reverse();
+        const count = Math.min(this.recentEventsCount, Math.max(0, Math.floor(limit)));
+        return Array.from({ length: count }, (_, index) => {
+            const position = (this.recentEventsStart + this.recentEventsCount - 1 - index + MAX_RECENT_EVENTS) % MAX_RECENT_EVENTS;
+            return this.recentEvents[position];
+        });
     }
 
     getRecentApiCalls(limit = 50): ApiCallRecord[] {

@@ -31,6 +31,7 @@ export const Permissions = {
   FILE_ADMIN_CONFIGURE: 'file.admin.configure-capacity',
   FILE_CROSS_APP: 'file.cross-app',
   FILE_LIST_ALL: 'file.list-all',
+  STORAGE_BACKUP: 'storage.backup',
 
   // Window
   WINDOW_CREATE: 'window.create',
@@ -100,6 +101,7 @@ export const Events = {
   KEYBOARD: 'keyboard',
   LANGUAGE_CHANGED: 'language.changed',
   THEME_CHANGED: 'theme.changed',
+  UI_MODE_CHANGED: 'ui.mode.changed',
   CLIPBOARD_CHANGED: 'clipboard.changed',
 } as const;
 

@@ -1,0 +1,39 @@
+{
+  "name": "sentryos-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "theia": {
+    "target": "browser-only",
+    "frontend": {
+      "config": {
+        "applicationName": "SentryOS Studio Workbench"
+      }
+    }
+  },
+  "dependencies": {
+    "@theia/core": "1.78.1",
+    "@theia/editor": "1.78.1",
+    "@theia/filesystem": "1.78.1",
+    "@theia/keymaps": "1.78.1",
+    "@theia/markers": "1.78.1",
+    "@theia/messages": "1.78.1",
+    "@theia/monaco": "1.78.1",
+    "@theia/navigator": "1.78.1",
+    "@theia/output": "1.78.1",
+    "@theia/preferences": "1.78.1",
+    "@theia/search-in-workspace": "1.78.1",
+    "@theia/userstorage": "1.78.1",
+    "@theia/workspace": "1.78.1",
+    "sentryos": "file:../..",
+    "sentryos-workbench-project": "file:./project-extension"
+  },
+  "devDependencies": {
+    "@theia/cli": "1.78.1"
+  },
+  "scripts": {
+    "build": "theia build --mode development",
+    "build:plugin": "node scripts/build-plugin.mjs",
+    "start": "theia start -a 127.0.0.1 -p 3000",
+    "test": "node --test"
+  }
+}

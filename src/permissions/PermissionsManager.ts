@@ -73,14 +73,18 @@ class PermissionsManager {
         this.appPermissions[newAppId] = new Set(allowedPermissions);
         return { success: true, data: newAppId };
     }
-    has(appId: string, permission: string): boolean {
+    /** Inspect a capability without recording an authorization decision. */
+    can(appId: string, permission: string): boolean {
         const perms = this.appPermissions[appId];
-        let granted = false;
         if (perms) {
             for (const p of perms) {
-                if (matchesPermission(p, permission)) { granted = true; break; }
+                if (matchesPermission(p, permission)) return true;
             }
         }
+        return false;
+    }
+    has(appId: string, permission: string): boolean {
+        const granted = this.can(appId, permission);
         this.monitor?.recordPermissionCheck(appId, permission, granted);
         return granted;
     }

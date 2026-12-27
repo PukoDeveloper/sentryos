@@ -6,7 +6,7 @@
 
 import type { EventBusResult } from '../kernel/types';
 import type { Kernel } from '../kernel/Kernel';
-import { DEFAULT_EXECUTION_TIMEOUT_MS, Permissions, Events } from '../kernel/constants';
+import { Permissions, Events } from '../kernel/constants';
 import type { IRuntime } from './IRuntime';
 import type {
     ProcessType,
@@ -27,6 +27,7 @@ abstract class BaseRuntime implements IRuntime {
      *  子類別可在同一個 Map 中存放更豐富的物件（例如 RuntimeProcess），
      *  因為它們結構上是 BaseProcessState 的超集。 */
     protected readonly processStates: Map<number, BaseProcessState> = new Map();
+    private readonly deferredHandlers = new Map<number, Array<{ name: string; args: unknown[] }>>();
     /** 引擎內建 API（process, event, ipc 等依賴 runtime 實例狀態的 API） */
     private readonly builtinApiEntries: Map<string, { factory: ApiFactory; gates: string[]; group?: string }> = new Map();
 
@@ -63,23 +64,50 @@ abstract class BaseRuntime implements IRuntime {
     /**
      * 語言無關的事件派發核心。
      * 在指定 PID 的沙箱中呼叫全域 handler 函式。
-     * 預設實作產生 JavaScript 程式碼字串（適用於 QuickJS/ScriptRuntime），
-     * 非 JS 引擎（如 Lua）的子類別應覆寫此方法以使用原生函式呼叫。
+     * 各引擎自行實作，不假定沙箱使用的語言。
      */
-    protected invokeHandler(pid: number, handlerName: string, arg: unknown): RuntimeResult<unknown> {
-        const safePayload = JSON.stringify(arg);
-        const safeHandler = JSON.stringify(handlerName);
-        const code = `(function(){var _h=${safeHandler};if(typeof globalThis[_h]==='function'){return globalThis[_h](${safePayload})}})()`;
-        return this.execute(pid, code, DEFAULT_EXECUTION_TIMEOUT_MS);
+    protected abstract invokeHandler(pid: number, handlerName: string, ...args: unknown[]): RuntimeResult<unknown>;
+
+    private dispatchHandler(pid: number, handlerName: string, ...args: unknown[]): RuntimeResult<unknown> {
+        const proc = this.getProcess(pid);
+        if (!proc || !this.processStates.has(pid)) return { success: false, error: 'ProcessNotFound' };
+        if (proc.status === 'suspended') {
+            const queue = this.deferredHandlers.get(pid) ?? [];
+            if (queue.length >= 256) {
+                console.warn(`[Runtime] Deferred callback queue is full for PID ${pid}`);
+                return { success: false, error: 'InboxFull' };
+            }
+            queue.push({ name: handlerName, args });
+            this.deferredHandlers.set(pid, queue);
+            return { success: true };
+        }
+        if (proc.status !== 'running') return { success: false, error: 'ProcessNotRunning' };
+        return this.invokeHandler(pid, handlerName, ...args);
+    }
+
+    protected drainDeferredHandlers(pid: number): void {
+        const queue = this.deferredHandlers.get(pid);
+        if (!queue) return;
+        while (queue.length && this.getProcess(pid)?.status === 'running' && this.processStates.has(pid)) {
+            const item = queue.shift()!;
+            try {
+                const result = this.invokeHandler(pid, item.name, ...item.args);
+                if (!result.success) console.warn('[Runtime] Deferred handler failed:', result);
+            } catch (error) {
+                console.warn('[Runtime] Deferred handler failed:', error);
+            }
+        }
+        if (queue.length === 0) this.deferredHandlers.delete(pid);
+    }
+
+    protected clearDeferredHandlers(pid: number): void {
+        this.deferredHandlers.delete(pid);
     }
 
     /** 在指定 processAppId 的執行中程序上呼叫 handler。 */
     private dispatchToHandler(processAppId: string, handlerName: string, arg: unknown): RuntimeResult<unknown> {
         const proc = this.processManager.getByProcessAppId(processAppId);
-        if (proc && proc.status === 'running' && this.processStates.has(proc.pid)) {
-            return this.invokeHandler(proc.pid, handlerName, arg);
-        }
-        return { success: false, error: 'ProcessNotFound' };
+        return proc ? this.dispatchHandler(proc.pid, handlerName, arg) : { success: false, error: 'ProcessNotFound' };
     }
 
     dispatchUiEvent(processAppId: string, event: Record<string, unknown>): RuntimeResult<unknown> {
@@ -111,23 +139,31 @@ abstract class BaseRuntime implements IRuntime {
             appId: process.processAppId,
             type: process.type,
             parentPid: process.parentPid,
+            array: () => [],
+            objectKeys: (value: unknown) => {
+                if (typeof value !== 'object' || value === null) throw new TypeError('objectKeys requires an object');
+                return Object.keys(value);
+            },
             status: () => this.getProcess(pid)?.status ?? 'stopped',
-            spawnChild: (appDefId?: string, type?: ProcessType) => {
+            spawnChild: async (appDefId?: string, type?: ProcessType) => {
                 const MAX_CHILDREN = 32;
                 if (process.children.size >= MAX_CHILDREN) {
                     return { success: false, error: 'TooManyChildren' };
                 }
                 const targetApp = typeof appDefId === 'string' && appDefId.length > 0 ? appDefId : process.appDefId;
-                const launchResult = this.processManager.launch(process.processAppId, targetApp, {
+                const app = this.kernel.get('catalogApps').find(entry => entry.appId === targetApp);
+                if (!app) return { success: false, error: 'AppNotFound' };
+                return this.kernel.resolve('applicationLauncher').launchApplication({
+                    app,
+                    callerAppId: process.processAppId,
                     parentPid: pid,
-                    type: type ?? process.type
+                    type: type ?? process.type,
                 });
-                if (!launchResult.success || launchResult.data == null) {
-                    return { success: false, error: launchResult.error ?? 'UnknownError' };
-                }
-                return { success: true, pid: launchResult.data };
             },
-            terminateSelf: () => this.processManager.terminate(process.processAppId, pid),
+            terminateSelf: () => {
+                setTimeout(() => this.kernel.resolve('applicationLauncher').terminateApplication(process.processAppId, 'Self-terminated'), 0);
+                return { success: true, data: pid };
+            },
             listProcesses: () => {
                 if (!this.permissions.has(process.processAppId, Permissions.PROCESS_LIST)) {
                     return { success: false, error: 'PermissionDenied' };
@@ -149,8 +185,20 @@ abstract class BaseRuntime implements IRuntime {
                     })
                 };
             },
-            terminateProcess: (targetPid: number) =>
-                this.processManager.terminate(process.processAppId, targetPid),
+            terminateProcess: (targetPid: number) => {
+                if (!this.permissions.has(process.processAppId, Permissions.PROCESS_TERMINATE)) {
+                    return { success: false, error: 'PermissionDenied' };
+                }
+                const target = this.getProcess(targetPid);
+                if (!target) return { success: false, error: 'NotFound' };
+                setTimeout(() => this.kernel.resolve('applicationLauncher').terminateApplication(target.processAppId, `Terminated by PID ${pid}`), 0);
+                return { success: true, data: targetPid };
+            },
+            suspendProcess: (targetPid: number) => {
+                if (targetPid === pid) return { success: false, error: 'InvalidTarget' };
+                return this.processManager.suspend(process.processAppId, targetPid);
+            },
+            resumeProcess: (targetPid: number) => this.processManager.resume(process.processAppId, targetPid),
         }));
 
         this.registerBuiltinApi('event', ({ pid, process }) => ({
@@ -207,10 +255,27 @@ abstract class BaseRuntime implements IRuntime {
         ];
 
         for (const [name, { factory, gates, group }] of allEntries) {
-            if (gates.length > 0 && !gates.some(g => this.permissions.hasAnyUnder(process.processAppId, g))) {
-                continue;
+            const permitted = () => gates.length === 0 || gates.some(g => this.permissions.hasAnyUnder(process.processAppId, g));
+            if (!permitted()) {
+                const optional = this.kernel.hasValue('catalogApps')
+                    ? this.kernel.get('catalogApps').find(app => app.appId === process.appDefId)?.optionalPermissions ?? []
+                    : [];
+                const canRequest = gates.some(g => optional.some(p => p === g || p.startsWith(g + '.') || g.startsWith(p + '.')));
+                if (!canRequest) continue;
             }
-            const wrapped = this.wrapApiObject(name, factory(ctx), process);
+            const api = factory(ctx);
+            if (!permitted()) {
+                for (const [key, value] of Object.entries(api)) {
+                    if (typeof value === 'function') {
+                        api[key] = (...args: unknown[]) => permitted()
+                            ? value(...args)
+                            : { success: false, error: 'PermissionDenied' };
+                    } else {
+                        delete api[key];
+                    }
+                }
+            }
+            const wrapped = this.wrapApiObject(name, api, process);
             if (group) {
                 const existing = (merged[group] ?? {}) as Record<string, HostApiValue>;
                 Object.assign(existing, wrapped);
@@ -232,11 +297,24 @@ abstract class BaseRuntime implements IRuntime {
                 const originalFn = value as HostApiFunction;
                 wrapped[key] = ((...args: unknown[]) => {
                     const start = performance.now();
-                    const result = originalFn(...args);
-                    const duration = performance.now() - start;
-                    const success = result != null && typeof result === 'object' && 'success' in result ? !!(result as Record<string, unknown>).success : true;
-                    monitor.recordApiCall(apiName, key, process.processAppId, process.pid, duration, success);
-                    return result;
+                    const record = (result: unknown, threw = false) => {
+                        const success = !threw && (result == null || typeof result !== 'object' || !('success' in result) || !!result.success);
+                        monitor.recordApiCall(apiName, key, process.processAppId, process.pid, performance.now() - start, success);
+                    };
+                    try {
+                        const result = originalFn(...args);
+                        if (result instanceof Promise) {
+                            return result.then(
+                                value => { record(value); return value; },
+                                error => { record(undefined, true); throw error; },
+                            );
+                        }
+                        record(result);
+                        return result;
+                    } catch (error) {
+                        record(undefined, true);
+                        throw error;
+                    }
                 }) as HostApiFunction;
             } else {
                 wrapped[key] = value;
@@ -274,19 +352,27 @@ abstract class BaseRuntime implements IRuntime {
 
         const listener = (...args: unknown[]) => {
             if (!this.processStates.has(pid)) return;
-            state.inbox.push({
+            if (state.inbox.length >= 256) {
+                console.warn('[Runtime] Event inbox is full:', eventName);
+                if (this.getProcess(pid)?.status === 'suspended') return;
+                state.inbox.shift();
+            }
+            const message: Message = {
                 fromPid: -1,
                 toPid: pid,
                 type: 'event',
                 channel: eventName,
                 payload: args,
                 timestamp: Date.now()
-            });
+            };
+            state.inbox.push(message);
             try {
-                const safeChannel = JSON.stringify(eventName);
-                const safePayload = JSON.stringify(args[0] ?? null);
-                this.execute(pid, `if(typeof onEvent==='function'){onEvent(${safeChannel},${safePayload})}`, DEFAULT_EXECUTION_TIMEOUT_MS);
-            } catch (err) { console.warn('[Runtime] onEvent dispatch failed (runtime may be destroyed):', err); }
+                const result = this.dispatchHandler(pid, 'onEvent', eventName, args[0] ?? null);
+                if (!result.success) {
+                    if (state.inbox[state.inbox.length - 1] === message) state.inbox.pop();
+                    console.warn('[Runtime] onEvent dispatch failed:', result);
+                }
+            } catch (err) { console.warn('[Runtime] onEvent dispatch failed:', err); }
         };
 
         const res = this.eventBus.on(processAppId, eventName, listener);
@@ -343,19 +429,9 @@ abstract class BaseRuntime implements IRuntime {
     }
 
     protected pushMessage(fromPid: number, toPid: number, channel: string, payload: unknown): RuntimeResult<boolean> {
-        const MAX_INBOX_SIZE = 256;
         const targetProc = this.getProcess(toPid);
-        if (!targetProc || targetProc.status !== 'running') {
+        if (!targetProc || targetProc.status === 'stopped') {
             return { success: false, error: 'ProcessNotFound' };
-        }
-
-        const targetState = this.processStates.get(toPid);
-        if (!targetState) {
-            return { success: false, error: 'ProcessNotFound' };
-        }
-
-        if (targetState.inbox.length >= MAX_INBOX_SIZE) {
-            return { success: false, error: 'InboxFull' };
         }
 
         const message: Message = {
@@ -366,12 +442,27 @@ abstract class BaseRuntime implements IRuntime {
             payload,
             timestamp: Date.now()
         };
+        const targetRuntime = this.kernel.resolve('runtimeRegistry').getForPid(toPid);
+        if (!targetRuntime.deliverMessage) return { success: false, error: 'ProcessNotFound' };
+        return targetRuntime.deliverMessage(message);
+    }
+
+    deliverMessage(message: Message): RuntimeResult<boolean> {
+        const MAX_INBOX_SIZE = 256;
+        const targetState = this.processStates.get(message.toPid);
+        if (!targetState) return { success: false, error: 'ProcessNotFound' };
+        if (targetState.inbox.length >= MAX_INBOX_SIZE) return { success: false, error: 'InboxFull' };
         targetState.inbox.push(message);
 
         // 自動呼叫目標程序的 onMessage 回呼（若存在）
         try {
-            const safeMsg = JSON.stringify({ fromPid: message.fromPid, channel: message.channel, payload: message.payload, timestamp: message.timestamp });
-            this.execute(toPid, `if(typeof onMessage==='function'){onMessage(${safeMsg})}`, DEFAULT_EXECUTION_TIMEOUT_MS);
+            const result = this.dispatchHandler(message.toPid, 'onMessage', {
+                fromPid: message.fromPid, channel: message.channel, payload: message.payload, timestamp: message.timestamp,
+            });
+            if (!result.success) {
+                if (targetState.inbox[targetState.inbox.length - 1] === message) targetState.inbox.pop();
+                return { success: false, error: result.error };
+            }
         } catch (err) {
             // JSON.stringify may fail on circular references; log and continue
             console.warn('[Runtime] onMessage dispatch failed:', err);

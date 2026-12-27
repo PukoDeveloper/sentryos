@@ -43,27 +43,32 @@ export function registerConsoleApi(kernel: Kernel): void {
   const launcher = kernel.resolve('applicationLauncher');
 
   runtimeRegistry.registerApi('consoleApi', ({ process }) => {
-    const controller = launcher.getConsoleControllers().get(process.processAppId);
     return {
       writeLine: (text: unknown) => {
         if (!permissions.has(process.processAppId, Permissions.CONSOLE_WRITE)) {
           return { success: false, error: 'PermissionDenied' };
         }
-        if (controller) controller.appendLine(String(text));
+        const controller = launcher.getConsoleControllers().get(process.processAppId);
+        if (!controller) return { success: false, error: 'ConsoleNotAvailable' };
+        controller.appendLine(String(text));
         return { success: true, data: null };
       },
       write: (text: unknown) => {
         if (!permissions.has(process.processAppId, Permissions.CONSOLE_WRITE)) {
           return { success: false, error: 'PermissionDenied' };
         }
-        if (controller) controller.appendText(String(text));
+        const controller = launcher.getConsoleControllers().get(process.processAppId);
+        if (!controller) return { success: false, error: 'ConsoleNotAvailable' };
+        controller.appendText(String(text));
         return { success: true, data: null };
       },
       clear: () => {
         if (!permissions.has(process.processAppId, Permissions.CONSOLE_WRITE)) {
           return { success: false, error: 'PermissionDenied' };
         }
-        if (controller) controller.clear();
+        const controller = launcher.getConsoleControllers().get(process.processAppId);
+        if (!controller) return { success: false, error: 'ConsoleNotAvailable' };
+        controller.clear();
         return { success: true, data: null };
       },
       /** ANSI 色彩/樣式常數，例如 OS.console.ANSI.RED */

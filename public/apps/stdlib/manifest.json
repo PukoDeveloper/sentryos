@@ -8,6 +8,7 @@
             "name": "Math Utils",
             "version": "2.0.0",
             "main": "math.js",
+            "libraryVariants": { "lua": "math.lua" },
             "type": "Library",
             "commands": [
                 { "name": "factorial", "description": "Calculate factorial of a number", "usage": "factorial <n>" },
@@ -30,6 +31,7 @@
             "name": "String Utils",
             "version": "2.0.0",
             "main": "string.js",
+            "libraryVariants": { "lua": "string.lua" },
             "type": "Library",
             "commands": [
                 { "name": "reverse",    "description": "Reverse a string",                  "usage": "reverse <text>" },
@@ -49,6 +51,7 @@
             "name": "UI Utils",
             "version": "2.0.0",
             "main": "ui.js",
+            "libraryVariants": { "lua": "ui.lua" },
             "type": "Library"
         },
         {
@@ -56,6 +59,7 @@
             "name": "i18n",
             "version": "2.0.0",
             "main": "i18n.js",
+            "libraryVariants": { "lua": "i18n.lua" },
             "type": "Library"
         },
         {
@@ -63,6 +67,7 @@
             "name": "DateTime",
             "version": "1.0.0",
             "main": "datetime.js",
+            "libraryVariants": { "lua": "datetime.lua" },
             "type": "Library",
             "commands": [
                 { "name": "date",      "description": "Show current date/time",        "usage": "date [pattern]" },

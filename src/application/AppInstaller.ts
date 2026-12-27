@@ -2,8 +2,7 @@
 // AppInstaller — 應用程式安裝器（核心層 UI）
 // ────────────────────────────────────────────────────────────
 // 顯示安裝確認對話框，列出應用程式請求的權限，並在使用者確認後
-// 將 manifest URL 寫入 sys:app.js，同時快取已同意的權限清單到
-// sys:app-grants（供開機時比對是否需要重新同意）。
+// 將 manifest URL 寫入 sys:app.js。啟動權限由獨立的審查服務處理。
 //
 // 使用方式：
 //   const installer = kernel.resolve('appInstaller');
@@ -12,6 +11,7 @@
 
 import type { Kernel } from '../kernel/Kernel';
 import type { LanguageManager } from '../language/LanguageManager';
+import { permissionLabel } from '../permissions/permissionLabels';
 
 // ── Public Types ─────────────────────────────────────────────
 
@@ -23,10 +23,12 @@ export interface InstallerManifestInfo {
     /** 此 manifest 中所有應用程式合併後的完整權限清單 */
     permissions: string[];
     manifestUrl: string;
+    sourceUrl?: string;
 }
 
 export interface InstallResult {
     confirmed: boolean;
+    error?: string;
 }
 
 // ── Internal Constants ────────────────────────────────────────
@@ -65,7 +67,7 @@ class AppInstaller {
 
     /**
      * 顯示安裝確認對話框，等待使用者選擇。
-     * 若使用者確認，自動寫入 sys:app.js 與 sys:app-grants。
+     * 若使用者確認，將安裝項目持久化至 sys:app.js。
      */
     requestInstall(info: InstallerManifestInfo): Promise<InstallResult> {
         return new Promise((resolve) => {
@@ -81,9 +83,9 @@ class AppInstaller {
                 permsToShow: info.permissions,
                 confirmKey: 'installer.btn.install',
                 onConfirm: () => {
-                    this._persistInstall(info.manifestUrl, info.permissions);
+                    const persisted = this._persistInstall(info.manifestUrl);
                     dismiss();
-                    resolve({ confirmed: true });
+                    resolve(persisted ? { confirmed: true } : { confirmed: false, error: 'PersistenceFailed' });
                 },
                 onCancel: () => {
                     dismiss();
@@ -95,6 +97,76 @@ class AppInstaller {
             requestAnimationFrame(() => backdrop.classList.add('is-visible'));
 
             const dismiss = () => this._dismissBackdrop(backdrop);
+        });
+    }
+
+    requestLocalInstallReview(info: InstallerManifestInfo, signal: AbortSignal, update = false): Promise<InstallResult> {
+        return this.requestLocalReview(info, signal, update ? 'update' : 'install');
+    }
+
+    requestLocalUninstallReview(info: InstallerManifestInfo, signal: AbortSignal): Promise<InstallResult> {
+        return this.requestLocalReview(info, signal, 'uninstall');
+    }
+
+    private requestLocalReview(info: InstallerManifestInfo, signal: AbortSignal, action: 'install' | 'update' | 'uninstall'): Promise<InstallResult> {
+        return new Promise(resolve => {
+            if (!this.container) {
+                resolve({ confirmed: false, error: 'InstallUiUnavailable' });
+                return;
+            }
+            if (signal.aborted) {
+                resolve({ confirmed: false, error: 'ProcessNotRunning' });
+                return;
+            }
+            const finish = (result: InstallResult) => {
+                signal.removeEventListener('abort', abort);
+                this._dismissBackdrop(backdrop);
+                resolve(result);
+            };
+            const abort = () => finish({ confirmed: false, error: 'ProcessNotRunning' });
+            const backdrop = this._buildDialog(info, {
+                titleKey: `installer.${action}.title`,
+                bodyKey: `installer.${action}.body`,
+                permsTitleKey: 'installer.label.perms',
+                permsToShow: info.permissions,
+                confirmKey: `installer.btn.${action}`,
+                focusCancel: true,
+                onConfirm: () => finish({ confirmed: true }),
+                onCancel: () => finish({ confirmed: false }),
+            });
+            this.container.appendChild(backdrop);
+            requestAnimationFrame(() => backdrop.classList.add('is-visible'));
+            signal.addEventListener('abort', abort, { once: true });
+        });
+    }
+
+    requestPermissionReview(info: InstallerManifestInfo, highRisk: string[], options?: { runtime?: boolean; signal?: AbortSignal }): Promise<boolean> {
+        return new Promise(resolve => {
+            if (!this.container) {
+                throw new Error('Permission review UI is unavailable');
+            }
+            if (options?.signal?.aborted) { resolve(false); return; }
+            const finish = (allowed: boolean) => {
+                options?.signal?.removeEventListener('abort', abort);
+                dismiss();
+                resolve(allowed);
+            };
+            const abort = () => finish(false);
+            const backdrop = this._buildDialog(info, {
+                titleKey: options?.runtime ? 'installer.runtime.title' : 'installer.review.title',
+                bodyKey: options?.runtime ? 'installer.runtime.body' : 'installer.review.body',
+                permsTitleKey: 'installer.label.perms',
+                permsToShow: info.permissions,
+                highRisk,
+                confirmKey: 'installer.btn.allow',
+                focusCancel: true,
+                onConfirm: () => finish(true),
+                onCancel: () => finish(false),
+            });
+            this.container.appendChild(backdrop);
+            requestAnimationFrame(() => backdrop.classList.add('is-visible'));
+            const dismiss = () => this._dismissBackdrop(backdrop);
+            options?.signal?.addEventListener('abort', abort, { once: true });
         });
     }
 
@@ -175,20 +247,34 @@ class AppInstaller {
 
     // ── Private: 儲存寫入 ─────────────────────────────────────
 
-    private _persistInstall(manifestUrl: string, permissions: string[]): void {
+    private _persistInstall(manifestUrl: string): boolean {
         const fs = this.kernel.resolve('fileSystem');
         const sysId = this.kernel.get('systemAppId');
 
-        // Add to app.js if not already present
         const appJsResult = fs.read(sysId, 'sys', SYS_APP_JS_KEY);
-        const existing: string[] = Array.isArray(appJsResult.data?.data)
-            ? (appJsResult.data!.data as string[])
-            : [];
-        if (!existing.includes(manifestUrl)) {
-            fs.write(sysId, 'sys', SYS_APP_JS_KEY, [...existing, manifestUrl], { ownerLabel: 'system' });
+        if (!appJsResult.success && appJsResult.error !== 'NotFound') {
+            console.error('[AppInstaller] Cannot read installed apps:', appJsResult.error);
+            return false;
         }
-
-        this._updateGrants(manifestUrl, permissions);
+        const data = appJsResult.data?.data;
+        if (data !== undefined && (!Array.isArray(data) || !data.every(value => typeof value === 'string'))) {
+            console.error('[AppInstaller] Installed app list is malformed');
+            return false;
+        }
+        const existing = Array.isArray(data) ? data.filter((value): value is string => typeof value === 'string') : [];
+        const written = fs.write(sysId, 'sys', SYS_APP_JS_KEY,
+            existing.includes(manifestUrl) ? existing : [...existing, manifestUrl], { ownerLabel: 'system' });
+        if (!written.success) {
+            console.error('[AppInstaller] Cannot write installed apps:', written.error);
+            return false;
+        }
+        if (fs.flush().success) return true;
+        const rollback = appJsResult.success
+            ? fs.write(sysId, 'sys', SYS_APP_JS_KEY, existing, { ownerLabel: 'system' })
+            : fs.delete(sysId, 'sys', SYS_APP_JS_KEY);
+        if (!rollback.success) console.error('[AppInstaller] Cannot roll back failed installation:', rollback.error);
+        console.error('[AppInstaller] Cannot persist installed apps');
+        return false;
     }
 
     private _updateGrants(manifestUrl: string, permissions: string[]): void {
@@ -223,8 +309,10 @@ class AppInstaller {
             bodyKey: string;
             permsTitleKey: string;
             permsToShow: string[];
+            highRisk?: string[];
             confirmKey: string;
             isReConsent?: boolean;
+            focusCancel?: boolean;
             onConfirm: () => void;
             onCancel: () => void;
         }
@@ -236,6 +324,7 @@ class AppInstaller {
         dialog.className = 'app-installer-dialog';
         dialog.setAttribute('role', 'dialog');
         dialog.setAttribute('aria-modal', 'true');
+        dialog.setAttribute('aria-label', this.t(opts.titleKey));
 
         // Icon
         const iconEl = document.createElement('div');
@@ -297,11 +386,21 @@ class AppInstaller {
             permsTitleEl.textContent = this.t(opts.permsTitleKey);
             permsSection.appendChild(permsTitleEl);
 
+            const scopeNote = document.createElement('div');
+            scopeNote.className = 'app-installer-perms-note';
+            scopeNote.textContent = this.t('installer.label.permissionScope');
+            permsSection.appendChild(scopeNote);
+
             const permsList = document.createElement('ul');
             permsList.className = 'app-installer-perms-list';
             for (const perm of opts.permsToShow) {
                 const item = document.createElement('li');
-                item.textContent = perm;
+                const name = document.createElement('span');
+                const locale = this.kernel.has('languageManager') ? this.kernel.resolve('languageManager').getCurrentLocale() : 'zh-TW';
+                name.textContent = `${opts.highRisk?.includes(perm) ? '⚠ ' : ''}${permissionLabel(perm, locale)}`;
+                const code = document.createElement('code');
+                code.textContent = perm;
+                item.append(name, code);
                 permsList.appendChild(item);
             }
             permsSection.appendChild(permsList);
@@ -320,6 +419,14 @@ class AppInstaller {
         urlEl.textContent = info.manifestUrl;
         urlEl.title = info.manifestUrl;
         dialog.appendChild(urlEl);
+
+        if (info.sourceUrl) {
+            const sourceEl = document.createElement('div');
+            sourceEl.className = 'app-installer-url';
+            sourceEl.textContent = `${this.t('installer.label.source')}: ${info.sourceUrl}`;
+            sourceEl.title = sourceEl.textContent;
+            dialog.appendChild(sourceEl);
+        }
 
         // Button row
         const btnRow = document.createElement('div');
@@ -344,8 +451,7 @@ class AppInstaller {
         dialog.appendChild(btnRow);
         backdrop.appendChild(dialog);
 
-        // Auto-focus confirm button
-        requestAnimationFrame(() => confirmBtn.focus());
+        requestAnimationFrame(() => (opts.focusCancel ? cancelBtn : confirmBtn).focus({ preventScroll: true }));
 
         return backdrop;
     }

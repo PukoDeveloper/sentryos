@@ -41,12 +41,19 @@ export interface UnloadResult {
   unloaded: string[];
 }
 
+export interface PluginManagerOptions {
+  defaultPermissions?: string[];
+  appTypePermissions?: Partial<Record<'window' | 'console' | 'service' | 'library' | 'plugin', string[]>>;
+}
+
 export class PluginManager {
   private readonly kernel: Kernel;
   private readonly plugins = new Map<string, LoadedPlugin>();
+  private readonly defaultPermissions: string[];
 
-  constructor(kernel: Kernel) {
+  constructor(kernel: Kernel, options: PluginManagerOptions = {}) {
     this.kernel = kernel;
+    this.defaultPermissions = options.defaultPermissions ?? [Permissions.WILDCARD];
   }
 
   /**
@@ -215,7 +222,7 @@ export class PluginManager {
     const pluginAppId = `${ID_PREFIX_PLUGIN}${plugin.pluginName}`;
     const permissions = this.kernel.resolve('permissions');
     const systemAppId = this.kernel.get('systemAppId');
-    const pluginPerms = plugin.permissions ?? [Permissions.WILDCARD];
+    const pluginPerms = plugin.permissions ?? this.defaultPermissions;
     permissions.registerAppId(systemAppId, pluginAppId, pluginPerms);
 
     const context = new PluginContext(plugin.pluginName, pluginAppId, this.kernel);

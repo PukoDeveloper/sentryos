@@ -1,5 +1,6 @@
 import type { Kernel } from '../kernel/Kernel';
 import { Permissions } from '../kernel/constants';
+import { loadLibraryIntoRuntime } from '../environment/loadLibrary';
 
 export function registerEnvApi(kernel: Kernel): void {
   const runtimeRegistry = kernel.resolve('runtimeRegistry');
@@ -48,19 +49,7 @@ export function registerEnvApi(kernel: Kernel): void {
       return { success: true };
     },
     loadLibrary: (libraryId: string) => {
-      if (!permissions.has(process.processAppId, Permissions.ENV_LOAD_LIBRARY)) {
-        return { success: false, error: 'PermissionDenied' };
-      }
-      const code = environmentManager.getLibraryCode(libraryId);
-      if (!code) return { success: false, error: 'LibraryNotFound' };
-      // Strip ES module export statements for script-mode evaluation.
-      // Library files may contain `export` declarations for import-mode
-      // compatibility; these are invalid in evalCode (script context).
-      const scriptCode = code
-        .replace(/^export\s+(var|const|let|function|class|default)\b[^\n]*/gm, '')
-        .replace(/^export\s*\{[^}]*\}\s*(from\s*['"][^'"]*['"])?\s*;?/gm, '')
-        .replace(/^export\s+\*\s*(from\s*['"][^'"]*['"])?\s*;?/gm, '');
-      return runtimeRegistry.getForPid(pid).evaluateInContext(pid, scriptCode);
+      return loadLibraryIntoRuntime(kernel, pid, process.processAppId, process.appDefId, libraryId);
     },
     listLibraries: () => {
       return { success: true, data: environmentManager.getLibraryIds() };

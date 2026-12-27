@@ -15,7 +15,7 @@ class EnvironmentManager {
     /** 環境變數 key → value */
     private variables = new Map<string, string>();
     /** libraryId → 原始碼快取 */
-    private libraryCodeCache = new Map<string, string>();
+    private libraryCodeCache = new Map<string, Map<string, string>>();
     /** 命令名稱 → CommandEntry */
     private commandRegistry = new Map<string, CommandEntry>();
 
@@ -57,12 +57,17 @@ class EnvironmentManager {
 
     // ── Library Code Cache ────────────────────────────
 
-    registerLibrary(libraryId: string, code: string): void {
-        this.libraryCodeCache.set(libraryId, code);
+    registerLibrary(libraryId: string, code: string, engine = 'quickjs'): void {
+        let variants = this.libraryCodeCache.get(libraryId);
+        if (!variants) {
+            variants = new Map();
+            this.libraryCodeCache.set(libraryId, variants);
+        }
+        variants.set(engine, code);
     }
 
-    getLibraryCode(libraryId: string): string | undefined {
-        return this.libraryCodeCache.get(libraryId);
+    getLibraryCode(libraryId: string, engine = 'quickjs'): string | undefined {
+        return this.libraryCodeCache.get(libraryId)?.get(engine);
     }
 
     hasLibrary(libraryId: string): boolean {

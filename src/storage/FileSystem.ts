@@ -1,8 +1,9 @@
 import type { Kernel } from '../kernel/Kernel';
 import type { Result } from '../kernel/types';
 import { STORAGE_TOTAL_CAPACITY, STORAGE_TIER_CAPACITIES, Permissions } from '../kernel/constants';
+import type { StorageTierDefinition } from '../kernel/systemConfig';
 
-type StorageTier = 'sys' | 'app' | 'user' | 'cache';
+type StorageTier = string;
 
 type StoragePrimitive = string | number | boolean | null;
 
@@ -39,6 +40,8 @@ type StorageError =
 	| 'CapacityExceeded'
 	| 'InvalidTier'
 	| 'InvalidKey'
+	| 'PersistenceFailed'
+	| 'StorageCorrupted'
 	| 'UnknownError';
 
 type StorageResult<TData = unknown> = Result<TData, StorageError> & {
@@ -57,7 +60,17 @@ interface WriteOptions {
 	ownerLabel?: string;
 }
 
+interface StorageChange {
+	tier: StorageTier;
+	key: string | null;
+	action: 'write' | 'delete' | 'external';
+}
+
 interface FileSystemAdapter {
+	flush(): StorageResult<void>;
+	retryPersistence(): StorageResult<void>;
+	onPersistenceError(listener: (tier: StorageTier, error: 'PersistenceFailed' | 'StorageCorrupted') => void): void;
+	onDidChange(listener: (change: StorageChange) => void): () => void;
 	read<TData extends StorageData>(appId: string, tier: StorageTier, key: string): StorageResult<StorageEntry<TData>>;
 	write<TData extends StorageData>(
 		appId: string,
@@ -71,16 +84,30 @@ interface FileSystemAdapter {
 	listByPrefix(appId: string, tier: StorageTier, prefix: string): StorageResult<StorageEntry[]>;
 	exists(appId: string, tier: StorageTier, key: string): StorageResult<boolean>;
 	usage(appId: string): StorageResult<StorageUsage>;
+	getTierInfo(appId?: string): StorageResult<{
+		totalCapacityBytes: number;
+		tiers: Array<{
+			name: string;
+			capacityBytes: number;
+			usedBytes: number;
+			entries: number;
+			tags: string[];
+			access: Record<string, { read: boolean; write: boolean; delete: boolean; list: boolean }>;
+		}>;
+	}>;
 	configureCapacity(appId: string, tier: StorageTier, capacity: number): StorageResult<number>;
 }
 
 interface FileSystemOptions {
 	totalCapacity?: number;
 	tierCapacities?: Partial<Record<StorageTier, number>>;
+	tiers?: Record<StorageTier, StorageTierDefinition>;
 	persistenceKey?: string;
 }
 
-const STORAGE_TIERS: StorageTier[] = ['sys', 'app', 'user', 'cache'];
+const DEFAULT_STORAGE_TIERS: StorageTier[] = ['sys', 'app', 'user', 'cache'];
+const SYSTEM_PRIVATE_CONSENT_KEY = 'app-consents-v1';
+const SYSTEM_PRIVATE_LOCAL_APPS_KEY = 'local-app-packages-v1';
 
 const DEFAULT_TOTAL_CAPACITY = STORAGE_TOTAL_CAPACITY;
 
@@ -132,26 +159,173 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 	private readonly kernel: Kernel;
 	private readonly totalCapacity: number;
 	private readonly tierCapacities: Record<StorageTier, number>;
+	private readonly tierDefinitions: Record<StorageTier, StorageTierDefinition>;
 	private readonly storage = new Map<StorageTier, Map<string, StorageEntry>>();
 	private readonly persistenceKey: string | null;
+	private readonly tierNames: StorageTier[];
+	private readonly pendingPersistence = new Set<StorageTier>();
+	private readonly changeListeners = new Set<(change: StorageChange) => void>();
+	private readonly blockedTiers = new Map<StorageTier, 'PersistenceFailed' | 'StorageCorrupted'>();
+	private readonly persistenceErrors = new Map<StorageTier, 'PersistenceFailed' | 'StorageCorrupted'>();
+	private persistenceErrorListener?: (tier: StorageTier, error: 'PersistenceFailed' | 'StorageCorrupted') => void;
+	private persistTimer: ReturnType<typeof setTimeout> | null = null;
 	/** 增量記錄每個 tier 的已用位元組數，避免每次寫入時全量掃描 */
-	private readonly tierUsedBytes: Record<StorageTier, number> = { sys: 0, app: 0, user: 0, cache: 0 };
+	private readonly tierUsedBytes: Record<StorageTier, number>;
 	private totalUsedBytes = 0;
 
 	constructor(kernel: Kernel, options: FileSystemOptions = {}) {
 		this.kernel = kernel;
 		this.totalCapacity = options.totalCapacity ?? DEFAULT_TOTAL_CAPACITY;
-		this.tierCapacities = {
-			...DEFAULT_TIER_CAPACITIES,
-			...options.tierCapacities,
-		};
+		this.tierNames = Array.from(new Set<StorageTier>([
+			...DEFAULT_STORAGE_TIERS,
+			...(options.tiers ? Object.keys(options.tiers) : []),
+		]));
+		const configuredTierCapacities = Object.fromEntries(
+			Object.entries(options.tiers ?? {}).map(([tier, definition]) => [tier, definition.capacity ?? options.tierCapacities?.[tier] ?? DEFAULT_TIER_CAPACITIES[tier] ?? 0])
+		) as Record<StorageTier, number>;
+		this.tierCapacities = Object.fromEntries(
+			Object.entries({
+				...DEFAULT_TIER_CAPACITIES,
+				...options.tierCapacities,
+				...configuredTierCapacities,
+			}).map(([tier, capacity]) => [tier, capacity ?? 0])
+		) as Record<StorageTier, number>;
+		this.tierDefinitions = {} as Record<StorageTier, StorageTierDefinition>;
+		for (const tier of this.tierNames) {
+			this.tierDefinitions[tier] = options.tiers?.[tier] ?? {};
+		}
 		this.persistenceKey = options.persistenceKey ?? 'sentryos:fs';
+		this.tierUsedBytes = Object.fromEntries(this.tierNames.map(tier => [tier, 0])) as Record<StorageTier, number>;
 
-		for (const tier of STORAGE_TIERS) {
+		for (const tier of this.tierNames) {
 			this.storage.set(tier, new Map());
 		}
 
 		this.loadFromStorage();
+		if (typeof window !== 'undefined') {
+			window.addEventListener('pagehide', this.flushPendingPersistence);
+		}
+	}
+
+	private readonly flushPendingPersistence = (): void => {
+		this.flush();
+	};
+
+	onPersistenceError(listener: (tier: StorageTier, error: 'PersistenceFailed' | 'StorageCorrupted') => void): void {
+		this.persistenceErrorListener = listener;
+		for (const [tier, error] of this.persistenceErrors) listener(tier, error);
+	}
+
+	onDidChange(listener: (change: StorageChange) => void): () => void {
+		if (!this.changeListeners.size && typeof window !== 'undefined') {
+			window.addEventListener('storage', this.notifyExternalChange);
+		}
+		this.changeListeners.add(listener);
+		return () => {
+			this.changeListeners.delete(listener);
+			if (!this.changeListeners.size && typeof window !== 'undefined') {
+				window.removeEventListener('storage', this.notifyExternalChange);
+			}
+		};
+	}
+
+	private readonly notifyExternalChange = (event: StorageEvent): void => {
+		if (!this.persistenceKey) return;
+		let storageUnavailable = false;
+		try {
+			if (event.storageArea !== localStorage) return;
+		} catch (error) {
+			console.error('[FileSystem] Cannot inspect external storage change:', error);
+			storageUnavailable = true;
+		}
+		if (event.key === null) {
+			for (const tier of this.tierNames) this.notifyChange({ tier, key: null, action: 'external' });
+			return;
+		}
+		const prefix = `${this.persistenceKey}:`;
+		if (!event.key.startsWith(prefix)) return;
+		const tier = event.key.slice(prefix.length);
+		if (!this.tierNames.includes(tier)) return;
+		if (storageUnavailable) {
+			this.notifyChange({ tier, key: null, action: 'external' });
+			return;
+		}
+		const parse = (raw: string | null): Map<string, string | undefined> => {
+			const entries: unknown = raw === null ? [] : JSON.parse(raw);
+			if (!Array.isArray(entries)) throw new Error('Invalid storage snapshot');
+			const result = new Map<string, string | undefined>();
+			for (const entry of entries) {
+				if (!entry || typeof entry !== 'object' || typeof entry.key !== 'string' ||
+					typeof entry.ownerAppId !== 'string' || entry.tier !== tier ||
+					typeof entry.createdAt !== 'number' || typeof entry.updatedAt !== 'number' ||
+					!('data' in entry) || result.has(entry.key)) throw new Error('Invalid storage entry');
+				result.set(entry.key, JSON.stringify(entry.data));
+			}
+			return result;
+		};
+		try {
+			const before = parse(event.oldValue);
+			const after = parse(event.newValue);
+			for (const key of new Set([...before.keys(), ...after.keys()])) {
+				if (before.has(key) !== after.has(key) || before.get(key) !== after.get(key)) {
+					this.notifyChange({ tier, key, action: 'external' });
+				}
+			}
+		} catch (error) {
+			console.error(`[FileSystem] Cannot compare external storage changes for '${tier}':`, error);
+			this.notifyChange({ tier, key: null, action: 'external' });
+		}
+	};
+
+	private notifyChange(change: StorageChange): void {
+		if (!this.changeListeners.size) return;
+		const listeners = [...this.changeListeners];
+		queueMicrotask(() => {
+			for (const listener of listeners) {
+				if (!this.changeListeners.has(listener)) continue;
+				try {
+					listener(change);
+				} catch (error) {
+					console.error('[FileSystem] Change listener failed:', error);
+				}
+			}
+		});
+	}
+
+	private reportPersistenceError(tier: StorageTier, error: 'PersistenceFailed' | 'StorageCorrupted'): void {
+		const previous = this.persistenceErrors.get(tier);
+		this.persistenceErrors.set(tier, error);
+		if (previous !== error) this.persistenceErrorListener?.(tier, error);
+	}
+
+	flush(): StorageResult<void> {
+		if (this.persistTimer !== null) {
+			clearTimeout(this.persistTimer);
+			this.persistTimer = null;
+		}
+		let failed = false;
+		for (const tier of this.pendingPersistence) {
+			try {
+				const tierMap = this.storage.get(tier);
+				if (!tierMap) continue;
+				const entries = Array.from(tierMap.values());
+				localStorage.setItem(`${this.persistenceKey}:${tier}`, JSON.stringify(entries));
+				this.pendingPersistence.delete(tier);
+				this.persistenceErrors.delete(tier);
+			} catch (error) {
+				failed = true;
+				console.error(`[FileSystem] Failed to persist storage tier '${tier}'`, error);
+				this.reportPersistenceError(tier, 'PersistenceFailed');
+			}
+		}
+		return failed ? { success: false, error: 'PersistenceFailed' } : { success: true };
+	}
+
+	retryPersistence(): StorageResult<void> {
+		for (const tier of Array.from(this.blockedTiers.keys())) this.loadTier(tier);
+		const blocked = this.blockedTiers.values().next().value;
+		if (blocked) return { success: false, error: blocked };
+		return this.flush();
 	}
 
 	private get permissions() { return this.kernel.resolve('permissions'); }
@@ -221,6 +395,7 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 		this.tierUsedBytes[tier] += netBytes;
 		this.totalUsedBytes += netBytes;
 		this.persistTier(tier);
+		this.notifyChange({ tier, key, action: 'write' });
 		return {
 			success: true,
 			data: {
@@ -248,6 +423,7 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 		this.tierUsedBytes[tier] -= freedBytes;
 		this.totalUsedBytes -= freedBytes;
 		this.persistTier(tier);
+		this.notifyChange({ tier, key, action: 'delete' });
 		return { success: true, data: key };
 	}
 
@@ -258,25 +434,27 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 				return { success: false, error: tierCheck.error };
 			}
 
-			if (!this.permissions.has(appId, makeStoragePermission('list', tier))) {
-				return { success: false, error: 'PermissionDenied' };
-			}
+			const access = this.checkTierAccess(appId, 'list', tier);
+			if (!access.success) return { success: false, error: access.error };
 
 			return {
 				success: true,
-				data: this.cloneEntries(Array.from(this.storage.get(tier)!.values())),
+				data: this.cloneEntries(Array.from(this.storage.get(tier)!.values()).filter(entry => this.canAccessEntry(appId, tier, entry.key)), this.checkTierAccess(appId, 'read', tier, false).success),
 			};
 		}
 
 		const entries: StorageEntry[] = [];
-		for (const currentTier of STORAGE_TIERS) {
-			if (!this.permissions.has(appId, makeStoragePermission('list', currentTier))) {
+		for (const currentTier of this.tierNames) {
+			const accessCheck = this.checkTierAccess(appId, 'list', currentTier, false);
+			if (!accessCheck.success) {
 				continue;
 			}
-			entries.push(...Array.from(this.storage.get(currentTier)!.values()));
+			const blocked = this.blockedTiers.get(currentTier);
+			if (blocked) return { success: false, error: blocked };
+			entries.push(...this.cloneEntries(Array.from(this.storage.get(currentTier)!.values()).filter(entry => this.canAccessEntry(appId, currentTier, entry.key)), this.checkTierAccess(appId, 'read', currentTier, false).success));
 		}
 
-		return { success: true, data: this.cloneEntries(entries) };
+		return { success: true, data: entries };
 	}
 
 	listByPrefix(appId: string, tier: StorageTier, prefix: string): StorageResult<StorageEntry[]> {
@@ -285,19 +463,18 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 			return { success: false, error: tierCheck.error };
 		}
 
-		if (!this.permissions.has(appId, makeStoragePermission('list', tier))) {
-			return { success: false, error: 'PermissionDenied' };
-		}
+		const access = this.checkTierAccess(appId, 'list', tier);
+		if (!access.success) return { success: false, error: access.error };
 
 		const tierStorage = this.storage.get(tier)!;
 		const entries: StorageEntry[] = [];
 		for (const [key, entry] of tierStorage) {
-			if (key.startsWith(prefix)) {
+			if (key.startsWith(prefix) && this.canAccessEntry(appId, tier, key)) {
 				entries.push(entry);
 			}
 		}
 
-		return { success: true, data: this.cloneEntries(entries) };
+		return { success: true, data: this.cloneEntries(entries, this.checkTierAccess(appId, 'read', tier, false).success) };
 	}
 
 	exists(appId: string, tier: StorageTier, key: string): StorageResult<boolean> {
@@ -315,11 +492,14 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 		let totalBytes = 0;
 		let totalEntries = 0;
 
-		for (const tier of STORAGE_TIERS) {
-			if (!this.permissions.has(appId, makeStoragePermission('list', tier))) {
+		for (const tier of this.tierNames) {
+			const accessCheck = this.checkTierAccess(appId, 'list', tier, false);
+			if (!accessCheck.success) {
 				tiers[tier] = { usedBytes: 0, capacityBytes: this.tierCapacities[tier], entries: 0 };
 				continue;
 			}
+			const blocked = this.blockedTiers.get(tier);
+			if (blocked) return { success: false, error: blocked };
 
 			const tierMap = this.storage.get(tier)!;
 			const tierBytes = this.tierUsedBytes[tier];
@@ -391,17 +571,21 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 			return { success: false, error: 'InvalidKey' };
 		}
 
-		if (!this.permissions.has(appId, makeStoragePermission(action, tier))) {
-			return { success: false, error: 'PermissionDenied' };
-		}
+		if (!this.canAccessEntry(appId, tier, key)) return { success: false, error: 'PermissionDenied' };
+		return this.checkTierAccess(appId, action, tier);
+	}
 
-		return { success: true };
+	private canAccessEntry(appId: string, tier: StorageTier, key: string): boolean {
+		return tier !== 'sys' || (key !== SYSTEM_PRIVATE_CONSENT_KEY && key !== SYSTEM_PRIVATE_LOCAL_APPS_KEY)
+			|| appId === this.kernel.get('systemAppId');
 	}
 
 	private validateTier(tier: StorageTier): StorageGuardResult {
-		if (!STORAGE_TIERS.includes(tier)) {
+		if (!this.storage.has(tier)) {
 			return { success: false, error: 'InvalidTier' };
 		}
+		const blocked = this.blockedTiers.get(tier);
+		if (blocked) return { success: false, error: blocked };
 
 		return { success: true };
 	}
@@ -418,10 +602,111 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 		return { success: true };
 	}
 
-	private cloneEntries(entries: StorageEntry[]): StorageEntry[] {
+	private checkTierAccess(appId: string, action: 'read' | 'write' | 'delete' | 'list', tier: StorageTier, audit = true): StorageGuardResult {
+		const tierDefinition = this.tierDefinitions[tier] ?? {};
+		const role = this.resolveAccessRole(appId);
+		const explicitRule = tierDefinition.access?.[appId];
+		const roleRule = tierDefinition.access?.[role];
+		const wildcardRule = tierDefinition.access?.['*'];
+		const resolvedRule = explicitRule ?? roleRule ?? wildcardRule;
+		const allowed = resolvedRule?.[action] ?? true;
+		if (allowed === false) {
+			return { success: false, error: 'PermissionDenied' };
+		}
+
+		if (action === 'list' && this.permissions.can(appId, Permissions.FILE_LIST_ALL)) {
+			if (audit) this.permissions.has(appId, Permissions.FILE_LIST_ALL);
+			return { success: true };
+		}
+
+		const permission = makeStoragePermission(action, tier);
+		if (!(audit ? this.permissions.has(appId, permission) : this.permissions.can(appId, permission))) {
+			return { success: false, error: 'PermissionDenied' };
+		}
+
+		return { success: true };
+	}
+
+	resolveTierByTag(tag: string): StorageTier | null {
+		for (const tier of this.tierNames) {
+			const definition = this.tierDefinitions[tier] ?? {};
+			if ((definition.tags ?? []).includes(tag)) {
+				return tier;
+			}
+		}
+		return null;
+	}
+
+	private resolveAccessRole(appId: string): string {
+		if (appId === this.kernel.get('systemAppId')) {
+			return 'system';
+		}
+		if (appId.startsWith('plugin_') || this.permissions.can(appId, '*')) {
+			return 'plugin';
+		}
+		if (appId.startsWith('user_') || appId === this.kernel.get('userAppId')) {
+			return 'user';
+		}
+		if (this.permissions.can(appId, Permissions.fileAction('read', 'user'))
+			|| this.permissions.can(appId, Permissions.fileAction('write', 'user'))
+			|| this.permissions.can(appId, Permissions.fileAction('list', 'user'))
+			|| this.permissions.can(appId, Permissions.fileAction('delete', 'user'))
+		) {
+			return 'user';
+		}
+		return 'app';
+	}
+
+	getTierInfo(appId?: string): StorageResult<{
+		totalCapacityBytes: number;
+		tiers: Array<{
+			name: string;
+			capacityBytes: number;
+			usedBytes: number;
+			entries: number;
+			tags: string[];
+			access: Record<string, { read: boolean; write: boolean; delete: boolean; list: boolean }>;
+		}>;
+	}> {
+		const tiers = this.tierNames
+			.map((tier) => {
+				if (appId && !this.checkTierAccess(appId, 'list', tier, false).success) {
+					return null;
+				}
+
+				const definition = this.tierDefinitions[tier] ?? {};
+				const access = Object.fromEntries(
+					Object.entries(definition.access ?? {}).map(([role, rule]) => [role, {
+						read: rule.read ?? true,
+						write: rule.write ?? true,
+						delete: rule.delete ?? true,
+						list: rule.list ?? true,
+					}])
+				) as Record<string, { read: boolean; write: boolean; delete: boolean; list: boolean }>;
+				return {
+					name: tier,
+					capacityBytes: this.tierCapacities[tier] ?? 0,
+					usedBytes: this.tierUsedBytes[tier] ?? 0,
+					entries: this.storage.get(tier)?.size ?? 0,
+					tags: definition.tags ?? [],
+					access,
+				};
+			})
+			.filter((tier): tier is NonNullable<typeof tier> => tier !== null);
+
+		return {
+			success: true,
+			data: {
+				totalCapacityBytes: this.totalCapacity,
+				tiers,
+			},
+		};
+	}
+
+	private cloneEntries(entries: StorageEntry[], includeData: boolean): StorageEntry[] {
 		return entries.map(entry => ({
 			...entry,
-			data: cloneStorageData(entry.data),
+			data: includeData ? cloneStorageData(entry.data) : null,
 		}));
 	}
 
@@ -429,28 +714,51 @@ class WebFileSystemAdapter implements FileSystemAdapter {
 
 	private persistTier(tier: StorageTier): void {
 		if (!this.persistenceKey) return;
-		try {
-			const tierMap = this.storage.get(tier)!;
-			const entries = Array.from(tierMap.values());
-			localStorage.setItem(`${this.persistenceKey}:${tier}`, JSON.stringify(entries));
-		} catch { /* quota exceeded or unavailable — silently skip */ }
+		this.pendingPersistence.add(tier);
+		if (this.persistTimer === null) {
+			this.persistTimer = setTimeout(this.flushPendingPersistence, 100);
+		}
 	}
 
 	private loadFromStorage(): void {
 		if (!this.persistenceKey) return;
-		for (const tier of STORAGE_TIERS) {
-			try {
-				const raw = localStorage.getItem(`${this.persistenceKey}:${tier}`);
-				if (!raw) continue;
-				const entries: StorageEntry[] = JSON.parse(raw);
-				const tierMap = this.storage.get(tier)!;
-				for (const entry of entries) {
-					tierMap.set(entry.key, entry);
-					const entrySize = calculateEntryByteSize(entry);
-					this.tierUsedBytes[tier] += entrySize;
-					this.totalUsedBytes += entrySize;
+		for (const tier of this.tierNames) this.loadTier(tier);
+	}
+
+	private loadTier(tier: StorageTier): void {
+		let raw: string | null;
+		try {
+			raw = localStorage.getItem(`${this.persistenceKey}:${tier}`);
+		} catch (error) {
+			this.blockedTiers.set(tier, 'PersistenceFailed');
+			console.error(`[FileSystem] Storage tier '${tier}' is unavailable`, error);
+			this.reportPersistenceError(tier, 'PersistenceFailed');
+			return;
+		}
+		try {
+			const entries: unknown = raw === null ? [] : JSON.parse(raw);
+			if (!Array.isArray(entries)) throw new Error('Storage snapshot is not an array');
+			const tierMap = new Map<string, StorageEntry>();
+			let bytes = 0;
+			for (const entry of entries) {
+				if (!entry || typeof entry !== 'object' || typeof entry.key !== 'string'
+					|| typeof entry.ownerAppId !== 'string' || entry.tier !== tier
+					|| typeof entry.createdAt !== 'number' || typeof entry.updatedAt !== 'number'
+					|| !('data' in entry) || tierMap.has(entry.key)) {
+					throw new Error('Invalid storage entry');
 				}
-			} catch { /* corrupted data — start fresh for this tier */ }
+				tierMap.set(entry.key, entry);
+				bytes += calculateEntryByteSize(entry);
+			}
+			this.totalUsedBytes += bytes - this.tierUsedBytes[tier];
+			this.storage.set(tier, tierMap);
+			this.tierUsedBytes[tier] = bytes;
+			this.blockedTiers.delete(tier);
+			this.persistenceErrors.delete(tier);
+		} catch (error) {
+			this.blockedTiers.set(tier, 'StorageCorrupted');
+			console.error(`[FileSystem] Invalid storage tier '${tier}'; original data was preserved`, error);
+			this.reportPersistenceError(tier, 'StorageCorrupted');
 		}
 	}
 }
@@ -459,6 +767,7 @@ export type {
 	FileSystemAdapter,
 	FileSystemOptions,
 	StorageData,
+	StorageChange,
 	StorageEntry,
 	StorageError,
 	StorageRecord,
@@ -469,6 +778,8 @@ export type {
 };
 
 export {
+	SYSTEM_PRIVATE_CONSENT_KEY,
+	SYSTEM_PRIVATE_LOCAL_APPS_KEY,
 	DEFAULT_TIER_CAPACITIES,
 	DEFAULT_TOTAL_CAPACITY,
 	WebFileSystemAdapter,

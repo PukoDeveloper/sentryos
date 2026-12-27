@@ -13,6 +13,7 @@ import type { RegisteredApplication } from '../application/ApplicationCatalog';
 //   "test.json"                → app 層, key = "{storageId}/test.json"
 //   "user:doc:readme"          → user 層, key = "{storageId}/doc:readme"
 //   "sys:boot-config"          → sys 層, key = "boot-config"（全域，無命名空間）
+//   "tag:cache"                → 依照 tag 找到對應分區（不論實際名稱為何）
 //   "@terminal/config.json"    → app 層, key = "terminal/config.json"（跨應用）
 //   "user:@terminal/data.json" → user 層, key = "terminal/data.json"（跨應用）
 
@@ -25,7 +26,7 @@ interface ResolvedPath {
 
 const TIER_PREFIXES: readonly string[] = ['sys:', 'app:', 'user:', 'cache:'];
 
-function resolvePath(path: string, appId: string): ResolvedPath {
+function resolvePath(path: string, appId: string, fileSystem?: { resolveTierByTag?: (tag: string) => string | null }): ResolvedPath {
   let tier: StorageTier = 'app';
   let remaining = path;
 
@@ -35,6 +36,25 @@ function resolvePath(path: string, appId: string): ResolvedPath {
       tier = prefix.slice(0, -1) as StorageTier;
       remaining = remaining.slice(prefix.length);
       break;
+    }
+  }
+
+  if (!remaining) {
+    return { tier, key: '', crossApp: false, namespace: appId };
+  }
+
+  const bareTier = ['sys', 'app', 'user', 'cache'].find((candidate) => remaining === candidate);
+  if (bareTier) {
+    tier = bareTier as StorageTier;
+    remaining = '';
+    return { tier, key: '', crossApp: false, namespace: appId };
+  }
+
+  if (remaining.startsWith('tag:')) {
+    const tagName = remaining.slice(4);
+    const resolvedTier = fileSystem?.resolveTierByTag?.(tagName) ?? null;
+    if (resolvedTier) {
+      return { tier: resolvedTier, key: '', crossApp: false, namespace: appId };
     }
   }
 
@@ -88,10 +108,58 @@ export function registerStorageApi(kernel: Kernel): void {
       return null;
     }
 
+    function getTierPolicy(tierName: string): { read: boolean; write: boolean; delete: boolean; list: boolean } | null {
+      const tierInfo = fileSystem.getTierInfo();
+      if (!tierInfo.success) {
+        return null;
+      }
+      const tierDefinition = tierInfo.data?.tiers.find((tier) => tier.name === tierName);
+      if (!tierDefinition) {
+        return null;
+      }
+
+      const explicitRule = tierDefinition.access?.[appId];
+      const roleRule = tierDefinition.access?.['user'] || tierDefinition.access?.['plugin'] || tierDefinition.access?.['app'];
+      const wildcardRule = tierDefinition.access?.['*'];
+      const resolvedRule = explicitRule ?? roleRule ?? wildcardRule;
+
+      return resolvedRule ? {
+        read: resolvedRule.read ?? true,
+        write: resolvedRule.write ?? true,
+        delete: resolvedRule.delete ?? true,
+        list: resolvedRule.list ?? true,
+      } : null;
+    }
+
+    function checkTierAccess(resolved: ResolvedPath, action: 'read' | 'write' | 'delete' | 'list'): string | null {
+      const policy = getTierPolicy(resolved.tier);
+      if (!policy) {
+        return null;
+      }
+      const allowed = policy[action];
+      if (allowed === false) {
+        return 'PermissionDenied';
+      }
+      return null;
+    }
+
+    function sanitizeTierList(tiers: ReturnType<typeof fileSystem.getTierInfo>['data']): ReturnType<typeof fileSystem.getTierInfo>['data'] {
+      if (!tiers) {
+        return tiers;
+      }
+      return {
+        ...tiers,
+        tiers: tiers.tiers.filter((tier) => {
+          const policy = getTierPolicy(tier.name);
+          return policy ? (policy.list ?? true) : true;
+        }),
+      };
+    }
+
     return {
       readFile: (path: string) => {
-        const resolved = resolvePath(path, storageId);
-        const err = checkCrossApp(resolved);
+        const resolved = resolvePath(path, storageId, fileSystem as unknown as { resolveTierByTag?: (tag: string) => string | null });
+        const err = checkCrossApp(resolved) ?? checkTierAccess(resolved, 'read');
         if (err) return { success: false, error: err };
 
         const result = fileSystem.read(appId, resolved.tier, resolved.key);
@@ -105,8 +173,8 @@ export function registerStorageApi(kernel: Kernel): void {
       },
 
       writeFile: (path: string, data: unknown, options?: Record<string, unknown>) => {
-        const resolved = resolvePath(path, storageId);
-        const err = checkCrossApp(resolved);
+        const resolved = resolvePath(path, storageId, fileSystem as unknown as { resolveTierByTag?: (tag: string) => string | null });
+        const err = checkCrossApp(resolved) ?? checkTierAccess(resolved, 'write');
         if (err) return { success: false, error: err };
 
         const result = fileSystem.write(appId, resolved.tier, resolved.key, data as any, { ...options, ownerLabel: storageId });
@@ -120,16 +188,16 @@ export function registerStorageApi(kernel: Kernel): void {
       },
 
       deleteFile: (path: string) => {
-        const resolved = resolvePath(path, storageId);
-        const err = checkCrossApp(resolved);
+        const resolved = resolvePath(path, storageId, fileSystem as unknown as { resolveTierByTag?: (tag: string) => string | null });
+        const err = checkCrossApp(resolved) ?? checkTierAccess(resolved, 'delete');
         if (err) return { success: false, error: err };
 
         return fileSystem.delete(appId, resolved.tier, resolved.key);
       },
 
       listFiles: (path?: string) => {
-        const resolved = resolvePath(path || '', storageId);
-        const err = checkCrossApp(resolved);
+        const resolved = resolvePath(path || '', storageId, fileSystem as unknown as { resolveTierByTag?: (tag: string) => string | null });
+        const err = checkCrossApp(resolved) ?? checkTierAccess(resolved, 'list');
         if (err) return { success: false, error: err };
 
         const result = fileSystem.listByPrefix(appId, resolved.tier, resolved.key);
@@ -143,8 +211,8 @@ export function registerStorageApi(kernel: Kernel): void {
       },
 
       fileExists: (path: string) => {
-        const resolved = resolvePath(path, storageId);
-        const err = checkCrossApp(resolved);
+        const resolved = resolvePath(path, storageId, fileSystem as unknown as { resolveTierByTag?: (tag: string) => string | null });
+        const err = checkCrossApp(resolved) ?? checkTierAccess(resolved, 'read');
         if (err) return { success: false, error: err };
 
         return fileSystem.exists(appId, resolved.tier, resolved.key);
@@ -161,7 +229,20 @@ export function registerStorageApi(kernel: Kernel): void {
         if (!permissions.has(appId, Permissions.FILE_LIST_ALL)) {
           return { success: false, error: 'PermissionDenied' };
         }
+        if (tier) {
+          const resolved = resolvePath(tier, storageId, fileSystem as unknown as { resolveTierByTag?: (tag: string) => string | null });
+          const err = checkCrossApp(resolved) ?? checkTierAccess(resolved, 'list');
+          if (err) return { success: false, error: err };
+        }
         return fileSystem.list(appId, tier as StorageTier | undefined);
+      },
+
+      getStorageTiers: () => {
+        const tierInfo = fileSystem.getTierInfo(appId);
+        if (!tierInfo.success) {
+          return tierInfo;
+        }
+        return { success: true, data: sanitizeTierList(tierInfo.data) };
       },
     };
   }, ['file', 'storage'], 'storage');

@@ -1,6 +1,6 @@
 import type { Kernel } from '../kernel/Kernel';
 import type { ThemeSettings, TaskbarMode } from '../ui/DesktopShell';
-import { Permissions, Events } from '../kernel/constants';
+import { Permissions, Events, BUILTIN_KERNEL_CONSOLE } from '../kernel/constants';
 
 const VALID_TASKBAR_MODES = ['docked', 'fullwidth', 'floating-compact'] as const;
 
@@ -47,6 +47,7 @@ function sanitizeTheme(theme: Record<string, unknown>): ThemeSettings {
 }
 
 const SETTINGS_KEY = 'system-theme';
+const UI_MODE_SETTINGS_KEY = 'system-ui-mode';
 const NOTIFICATION_SETTINGS_KEY = 'notification-settings';
 const LANGUAGE_SETTINGS_KEY = 'system-language';
 const SETTINGS_TIER = 'sys' as const;
@@ -55,6 +56,7 @@ export function registerSettingsApi(kernel: Kernel): void {
   const runtimeRegistry = kernel.resolve('runtimeRegistry');
   const permissions = kernel.resolve('permissions');
   const desktopShell = kernel.resolve('desktopShell');
+  const uiModeManager = kernel.resolve('uiModeManager');
   const fileSystem = kernel.resolve('fileSystem');
   const processManager = kernel.resolve('processManager');
   const windowManager = kernel.resolve('windowManager');
@@ -98,6 +100,59 @@ export function registerSettingsApi(kernel: Kernel): void {
         return { success: false, error: 'PermissionDenied' };
       }
       const result = fileSystem.read(systemAppId, SETTINGS_TIER, SETTINGS_KEY);
+      if (result.success && result.data) {
+        return { success: true, data: result.data.data };
+      }
+      return { success: true, data: null };
+    },
+
+    // ── UI Mode ──────────────────────────────────────────────
+    getUiMode: () => {
+      if (!permissions.has(process.processAppId, Permissions.SETTINGS_READ)) {
+        return { success: false, error: 'PermissionDenied' };
+      }
+      const current = uiModeManager.getCurrentMode();
+      return { success: true, data: current ? { id: current.id, label: current.label } : null };
+    },
+    getAvailableUiModes: () => {
+      if (!permissions.has(process.processAppId, Permissions.SETTINGS_READ)) {
+        return { success: false, error: 'PermissionDenied' };
+      }
+      return {
+        success: true,
+        data: uiModeManager.getAvailableModes().map(m => ({
+          id: m.id,
+          label: m.label,
+          description: m.description,
+        })),
+      };
+    },
+    applyUiMode: (modeId: string) => {
+      if (!permissions.has(process.processAppId, Permissions.SETTINGS_WRITE)) {
+        return { success: false, error: 'PermissionDenied' };
+      }
+      const applied = uiModeManager.applyMode(modeId);
+      if (!applied) return { success: false, error: 'InvalidMode' };
+      const mode = uiModeManager.getCurrentMode();
+      eventBus.emit(systemAppId, Events.UI_MODE_CHANGED, mode);
+      return { success: true, data: mode ? { id: mode.id, label: mode.label } : null };
+    },
+    saveUiMode: (modeId: string) => {
+      if (!permissions.has(process.processAppId, Permissions.SETTINGS_WRITE)) {
+        return { success: false, error: 'PermissionDenied' };
+      }
+      const applied = uiModeManager.applyMode(modeId);
+      if (!applied) return { success: false, error: 'InvalidMode' };
+      const mode = uiModeManager.getCurrentMode();
+      eventBus.emit(systemAppId, Events.UI_MODE_CHANGED, mode);
+      fileSystem.write(systemAppId, SETTINGS_TIER, UI_MODE_SETTINGS_KEY, { modeId }, { overwrite: true });
+      return { success: true, data: mode ? { id: mode.id, label: mode.label } : null };
+    },
+    loadSavedUiMode: () => {
+      if (!permissions.has(process.processAppId, Permissions.SETTINGS_READ)) {
+        return { success: false, error: 'PermissionDenied' };
+      }
+      const result = fileSystem.read(systemAppId, SETTINGS_TIER, UI_MODE_SETTINGS_KEY);
       if (result.success && result.data) {
         return { success: true, data: result.data.data };
       }
@@ -188,8 +243,51 @@ export function registerSettingsApi(kernel: Kernel): void {
           permissions: app.permissions,
           maxInstances: app.maxInstances ?? 0,
           autoStart: app.autoStart,
+          consentRevocable: app.coreConsentExempt !== true && app.appId !== BUILTIN_KERNEL_CONSOLE && app.appId !== process.appDefId,
         })),
       };
+    },
+    revokeAppConsent: async (appId: unknown) => {
+      if (!permissions.has(process.processAppId, Permissions.MANAGE_PERMISSIONS) ||
+          !permissions.has(process.processAppId, Permissions.PROCESS_TERMINATE)) {
+        return { success: false, error: 'PermissionDenied' };
+      }
+      if (typeof appId !== 'string') return { success: false, error: 'InvalidAppId' };
+      const app = catalogApps.find(item => item.appId === appId);
+      if (!app) return { success: false, error: 'AppNotFound' };
+      if (app.coreConsentExempt || appId === BUILTIN_KERNEL_CONSOLE || appId === process.appDefId) {
+        return { success: false, error: 'ProtectedApplication' };
+      }
+      const library = app.runtimeType === 'Library';
+      const warning = languageManager.t('installer', library ? 'installer.revoke.library' : 'installer.revoke.app');
+      if (!window.confirm(warning)) return { success: false, error: 'Cancelled' };
+      const isRunning = () => {
+        const current = processManager.get(process.pid);
+        return current?.processAppId === process.processAppId && current.status === 'running'
+          && permissions.has(process.processAppId, Permissions.MANAGE_PERMISSIONS)
+          && permissions.has(process.processAppId, Permissions.PROCESS_TERMINATE);
+      };
+      try {
+        await kernel.resolve('appConsent').revoke(app, isRunning);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'ProcessNotRunning') {
+          return { success: false, error: 'ProcessNotRunning' };
+        }
+        console.error('[Settings] Cannot revoke application consent:', error);
+        return { success: false, error: 'ConsentUnavailable' };
+      }
+      const launcher = kernel.resolve('applicationLauncher');
+      try {
+        for (const target of processManager.getByApp(appId)) {
+          launcher.terminateApplication(target.processAppId, 'Application consent revoked');
+          if (processManager.get(target.pid)) return { success: false, error: 'TerminationFailed' };
+        }
+      } catch (error) {
+        console.error('[Settings] Cannot stop application after consent revocation:', error);
+        return { success: false, error: 'TerminationFailed' };
+      }
+      if (library) setTimeout(() => location.reload(), 0);
+      return { success: true, data: { restartRequired: library } };
     },
     getAppProcesses: () => {
       if (!permissions.has(process.processAppId, Permissions.SETTINGS_READ)) {
@@ -233,6 +331,9 @@ export function registerSettingsApi(kernel: Kernel): void {
       }
       // 同步桌面外殼語系
       desktopShell.setLocale(locale, (key: string) => languageManager.t('desktop', key));
+      // 同步 Shell Chrome 翻譯（狀態列、系統匣等）
+      uiModeManager.refreshChrome();
+      windowManager.refreshWindowLabels();
       // 持久化語言設定
       fileSystem.write(systemAppId, SETTINGS_TIER, LANGUAGE_SETTINGS_KEY,
         languageManager.exportSettings(), { overwrite: true });

@@ -61,6 +61,16 @@
             ]
         },
         {
+            "id": "native-ui-demo",
+            "name": "原生 UI 元件示範",
+            "version": "1.0.0",
+            "main": "native-ui-demo.js",
+            "type": "Window",
+            "icon": "icon.svg",
+            "permissions": ["window.create"],
+            "maxInstances": 1
+        },
+        {
             "id": "lua-window-demo",
             "name": "Lua 視窗 Demo",
             "version": "1.0.0",

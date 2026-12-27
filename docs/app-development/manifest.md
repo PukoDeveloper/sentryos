@@ -59,11 +59,18 @@
 | `type` | AppType | | `'Window'` | 應用程式類型 |
 | `icon` | string | | | 圖示檔案路徑 |
 | `permissions` | string[] | | `[]` | 應用程式權限列表 |
+| `optionalPermissions` | string[] | | `[]` | 可在執行時個別向使用者申請的具體權限，不會在啟動時授予 |
 | `maxInstances` | number | | 不限 | 最大實例數（1 = 單例） |
 | `autoStart` | boolean | | Service/Library: true | 是否自動啟動 |
 | `hidden` | boolean | | `false` | 隱藏於啟動選單 |
 | `engine` | string | | `'quickjs'` | Runtime 引擎識別字串 |
+| `entryFormat` | `'text'` \| `'binary'` | | `'text'` | 入口格式；binary 需要 runtime 支援 |
+| `libraryVariants` | Record&lt;string, string&gt; | | | 僅 Library：其他引擎識別字串至相對來源路徑的對應 |
 | `commands` | Command[] | | | 靜態宣告命令（Library 用） |
+
+例如 Library 的 `main` 為 `math.js` 時可宣告
+`"libraryVariants": { "lua": "math.lua" }`。系統會在註冊前讀取所有版本；
+任一檔案載入失敗時不會註冊部分版本。
 
 ---
 
@@ -105,3 +112,9 @@ type AppType = 'Service' | 'Window' | 'Console' | 'Library';
 每個 app 自行宣告所需權限，不再從套件層級繼承。
 
 若 app 未定義 `permissions`，預設為空陣列 `[]`。
+
+`optionalPermissions` 最多可宣告 64 個權限識別字，不支援萬用字元；權限前綴仍涵蓋下層範圍；
+識別字最長 200 字元，由小寫命名空間及點分隔的英數、底線或連字號組成；
+既有 `permissions` 的啟動審查與授權行為不變。可選權限須透過
+[`OS.permissions.request()`](./host-api.md#執行時權限) 在使用時申請，
+允許僅對目前程序有效，程序結束後不保留。

@@ -1,0 +1,14 @@
+{
+  "name": "sentryos-workbench-project",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "theiaExtensions": [
+    { "frontend": "./lib/frontend-module.js" }
+  ],
+  "dependencies": {
+    "@theia/core": "1.78.1",
+    "@theia/filesystem": "1.78.1",
+    "@theia/workspace": "1.78.1"
+  }
+}

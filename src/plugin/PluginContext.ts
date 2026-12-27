@@ -6,6 +6,8 @@ import type { ApiFactory, RuntimeAdapter } from '../runtime/types';
 import type { IRuntime } from '../runtime/IRuntime';
 import { BaseRuntime } from '../runtime/BaseRuntime';
 import { AdapterRuntime } from '../runtime/AdapterRuntime';
+import type { SystemUiModeDefinition } from '../ui/modes/types';
+import type { ShellChromeComponent } from '../ui/chrome/types';
 
 /**
  * 每個插件在 setup/teardown 時取得的上下文。
@@ -19,6 +21,8 @@ export class PluginContext {
   // ── cleanup tracking ──
   private readonly registeredApis: string[] = [];
   private readonly registeredUiComponents: string[] = [];
+  private readonly registeredUiModes: string[] = [];
+  private readonly registeredShellChrome: string[] = [];
   private readonly registeredRuntimes: string[] = [];
   private readonly eventListeners: { event: string; listener: (...args: unknown[]) => void }[] = [];
 
@@ -38,6 +42,10 @@ export class PluginContext {
   /** 取得 Kernel 中的值 */
   get<K extends Parameters<Kernel['get']>[0]>(key: K): ReturnType<Kernel['get']> {
     return this.kernel.get(key);
+  }
+
+  hasValue(key: Parameters<Kernel['hasValue']>[0]): boolean {
+    return this.kernel.hasValue(key);
   }
 
   // ── Event Bus (scoped to plugin appId) ────────────────────
@@ -99,6 +107,22 @@ export class PluginContext {
     return result;
   }
 
+  // ── Shell UI Mode & Chrome registration ─────────────────
+
+  /** 註冊自訂 UI 模式（可設定 extends 繼承內建模式） */
+  registerUiMode(definition: SystemUiModeDefinition): void {
+    const uiModeManager = this.kernel.resolve('uiModeManager');
+    uiModeManager.registerMode(definition);
+    this.registeredUiModes.push(definition.id);
+  }
+
+  /** 註冊 Shell Chrome 元件（狀態列、電池、關機按鈕等） */
+  registerShellChrome(component: ShellChromeComponent): void {
+    const uiModeManager = this.kernel.resolve('uiModeManager');
+    uiModeManager.registerChromeComponent(component);
+    this.registeredShellChrome.push(component.id);
+  }
+
   // ── Runtime 建立 ──────────────────────────────────────────
 
   /**
@@ -111,7 +135,8 @@ export class PluginContext {
    * const runtime = context.createRuntime({
    *   createSandbox(pid) { return new LuaVM(); },
    *   injectGlobals(vm, api) { vm.global.set('OS', api); },
-   *   execute(vm, code) { return vm.doString(code); },
+   *   execute(vm, code) { return vm.doStringSync(code); },
+   *   callHandler(vm, name, ...args) { return vm.callGlobal(name, ...args); },
    *   destroy(vm) { vm.close(); },
    * });
    * context.registerRuntime('lua', runtime);
@@ -123,13 +148,15 @@ export class PluginContext {
 
   /**
    * BaseRuntime 類別參考，供進階插件直接繼承。
-   * 繼承後需自行實作 execute / evaluateInContext / destroyProcessRuntime / destroyAll。
+   * 繼承後需自行實作執行、資源管理、記憶體資訊及 invokeHandler。
    *
    * @example
    * ```js
    * class MyRuntime extends context.BaseRuntime {
    *   execute(pid, code, timeoutMs, entryPath) { ... }
    *   evaluateInContext(pid, code) { ... }
+   *   invokeHandler(pid, name, ...args) { ... }
+   *   getMemoryUsage() { ... }
    *   destroyProcessRuntime(pid) { ... }
    *   destroyAll() { ... }
    * }
@@ -209,6 +236,19 @@ export class PluginContext {
       uiComponentRegistry.unregister(type);
     }
     this.registeredUiComponents.length = 0;
+
+    // Remove registered shell chrome components
+    const uiModeManager = this.kernel.resolve('uiModeManager');
+    for (const id of this.registeredShellChrome) {
+      uiModeManager.unregisterChromeComponent(id);
+    }
+    this.registeredShellChrome.length = 0;
+
+    // Remove registered UI modes
+    for (const id of this.registeredUiModes) {
+      uiModeManager.unregisterMode(id);
+    }
+    this.registeredUiModes.length = 0;
 
     // Remove registered runtime engines
     for (const engine of this.registeredRuntimes) {

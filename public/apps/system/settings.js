@@ -2,6 +2,7 @@
 if (!_loadResult.success) {
   throw new Error('Failed to load UI library: ' + (_loadResult.error || 'Unknown'));
 }
+UI.useNativeComponents();
 
 // ── Presets ──────────────────────────────────────────────────
 var wallpapers = [
@@ -98,48 +99,20 @@ if (saved.success && saved.data) {
 
 // ── Styles ───────────────────────────────────────────────────
 var sidebarStyle = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '2px',
-  width: '170px',
-  minWidth: '170px',
-  padding: '14px 10px',
-  borderRight: '1px solid rgba(255,255,255,0.08)',
-  background: 'rgba(255,255,255,0.02)',
+  className: 'settings-sidebar',
 };
 
 function navBtnStyle(active) {
   return {
-    padding: '10px 14px',
-    borderRadius: '10px',
-    fontSize: '13px',
+    className: 'settings-nav-button',
     fontWeight: active ? 'bold' : 'normal',
     background: active ? 'rgba(255,255,255,0.1)' : 'transparent',
     color: active ? '#f4f7fb' : 'rgba(216,232,255,0.6)',
-    textAlign: 'left',
-  };
-}
-
-function navBtnStyleCompact(active) {
-  return {
-    padding: '6px 10px',
-    borderRadius: '8px',
-    fontSize: '12px',
-    fontWeight: active ? 'bold' : 'normal',
-    background: active ? 'rgba(255,255,255,0.1)' : 'transparent',
-    color: active ? '#f4f7fb' : 'rgba(216,232,255,0.6)',
-    whiteSpace: 'nowrap',
-    textAlign: 'center',
   };
 }
 
 var contentStyle = {
-  flex: '1',
-  padding: '20px',
-  overflow: 'auto',
-  minWidth: '0',
-  display: 'flex',
-  flexDirection: 'column',
+  className: 'settings-content',
 };
 
 var sectionTitle = {
@@ -811,6 +784,8 @@ function renderNotificationsPage(self) {
 
 // ── 應用程式頁面 ─────────────────────────────────────────────
 var appsSelectedApp = null;
+var consentStatus = '';
+var consentPending = false;
 
 function renderAppsPage(self) {
   var appsResult = OS.settings.getApps();
@@ -862,6 +837,7 @@ function renderAppItem(app, procCountMap, typeColors, self) {
     UI.button('詳情', {
       onClick: function () {
         appsSelectedApp = app.appId;
+        consentStatus = '';
         self.rerender();
       },
       style: {
@@ -1005,6 +981,26 @@ function renderAppDetail(app, runningCount, self) {
       })
       : UI.text('此應用程式無需任何權限', { fontSize: '12px', color: 'rgba(216,232,255,0.35)' }),
 
+    app.consentRevocable ? UI.button(consentPending ? '處理中…' : '撤回權限同意', {
+      onClick: function () {
+        if (consentPending) return;
+        consentPending = true;
+        consentStatus = '';
+        self.rerender();
+        OS.settings.revokeAppConsent(app.appId).then(function (result) {
+          consentPending = false;
+          consentStatus = result.success ? '已撤回，重新啟動應用程式時可再次審查'
+            : result.error === 'Cancelled' ? '已取消' : '撤回失敗：' + (result.error || 'UnknownError');
+          self.rerender();
+        }, function () {
+          consentPending = false;
+          consentStatus = '撤回失敗';
+          self.rerender();
+        });
+      },
+    }) : UI.text('此系統應用程式不提供撤回同意', { fontSize: '12px', color: 'rgba(216,232,255,0.45)' }),
+    UI.text(consentStatus, { fontSize: '12px', color: '#d8e8ff' }),
+
   ], { gap: '8px', flex: '1' });
 }
 
@@ -1139,7 +1135,20 @@ function renderDefaultsPage(self) {
   ], { gap: '8px', flex: '1' });
 }
 
-// ── 儲存空間頁面（預留）──────────────────────────────────────
+var backupStatus = '';
+
+function backupResult(result, action, self) {
+  if (result.success) {
+    backupStatus = action + '完成：' + result.data.entries + ' 筆資料'
+      + (result.data.excluded ? '，排除 ' + result.data.excluded + ' 筆可能含機密的資料' : '')
+      + (result.data.conflicts ? '，覆寫 ' + result.data.conflicts + ' 筆' : '');
+  } else {
+    backupStatus = result.error === 'Cancelled' ? '已取消' : action + '失敗：' + (result.error || 'UnknownError');
+  }
+  self.rerender();
+}
+
+// ── 儲存空間頁面 ────────────────────────────────────────────
 function renderStoragePage(self) {
   return UI.column([
     UI.heading('儲存空間', { color: '#ecf4ff' }),
@@ -1148,6 +1157,19 @@ function renderStoragePage(self) {
     stubSection('空間總覽', '查看 sys / app / user / cache 各層剩餘空間與容量。'),
     stubSection('容量配置', '調整各儲存層的最大容量分配。'),
     stubSection('清除快取', '釋放 cache 層中的過期或無用資料。'),
+    UI.text('資料備份與還原', sectionTitle),
+    UI.text('僅備份所選資料層，不包含系統設定或權限同意紀錄。請檢查檔案內容是否含有機密。', { fontSize: '12px', color: 'rgba(216,232,255,0.65)' }),
+    UI.row([
+      UI.button('匯出使用者資料', { onClick: function () { backupResult(OS.settings.exportBackup(['user']), '匯出', self); } }),
+      UI.button('匯出 App 資料', { onClick: function () { backupResult(OS.settings.exportBackup(['app']), '匯出', self); } }),
+      UI.button('匯出兩者', { onClick: function () { backupResult(OS.settings.exportBackup(['user', 'app']), '匯出', self); } }),
+    ], { gap: '8px', flexWrap: 'wrap' }),
+    UI.button('選擇備份並還原', {
+      onClick: function () {
+        OS.settings.importBackup().then(function (result) { backupResult(result, '還原', self); });
+      },
+    }),
+    UI.text(backupStatus, { fontSize: '12px', color: '#d8e8ff' }),
   ], { gap: '8px', flex: '1' });
 }
 
@@ -1477,9 +1499,6 @@ function stubSection(title, desc) {
   ]);
 }
 
-// ── Responsive state ─────────────────────────────────────────
-var _winWidth = 700;
-
 // ── Render ───────────────────────────────────────────────────
 var app = UI.createApp({
   title: '系統設定',
@@ -1488,10 +1507,6 @@ var app = UI.createApp({
   resizable: true,
   state: {},
   render: function (s, self) {
-    var sizeResult = self.getSize();
-    _winWidth = (sizeResult && sizeResult.success && sizeResult.data) ? sizeResult.data.width : 700;
-    var isNarrow = _winWidth < 560;
-
     // Build nav items
     var navItems = [];
     for (var i = 0; i < pages.length; i++) {
@@ -1503,7 +1518,7 @@ var app = UI.createApp({
             currentPage = page.id;
             self.rerender();
           },
-          style: isNarrow ? navBtnStyleCompact(isActive) : navBtnStyle(isActive),
+          style: navBtnStyle(isActive),
         }));
       })(pages[i]);
     }
@@ -1524,29 +1539,11 @@ var app = UI.createApp({
       default: content = renderHomePage(self); break;
     }
 
-    if (isNarrow) {
-      return UI.column([
-        UI.box(navItems, {
-          display: 'flex',
-          flexDirection: 'row',
-          flexWrap: 'wrap',
-          gap: '2px',
-          padding: '6px 8px',
-          borderBottom: '1px solid rgba(255,255,255,0.08)',
-          background: 'rgba(255,255,255,0.02)',
-          overflowX: 'auto',
-        }),
+    return UI.box([
+      UI.box([
+        UI.box(navItems, sidebarStyle, 'sidebar'),
         UI.box([content], contentStyle, 'content-area'),
-      ], { height: '100%', gap: '0' });
-    }
-
-    return UI.row([
-      UI.box(navItems, sidebarStyle, 'sidebar'),
-      UI.box([content], contentStyle, 'content-area'),
-    ], {
-      height: '100%',
-      gap: '0',
-      alignItems: 'stretch',
-    });
+      ], { className: 'settings-layout' }),
+    ], { className: 'settings-container' });
   },
 });

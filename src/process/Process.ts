@@ -11,6 +11,8 @@ class Process {
     readonly processAppId: string;
     readonly type: AppType;
     readonly parentPid: number | null;
+    sourceUrl?: string;
+    private readonly stopController = new AbortController();
     private _status: 'running' | 'stopped' | 'suspended';
     /** 直屬子程序的 PID 集合 */
     readonly children: Set<number>;
@@ -35,6 +37,10 @@ class Process {
         return this._status;
     }
 
+    get stopSignal(): AbortSignal {
+        return this.stopController.signal;
+    }
+
     suspend(): void {
         if (this._status === 'running') this._status = 'suspended';
     }
@@ -46,6 +52,7 @@ class Process {
     /** 僅供 ProcessManager 內部呼叫 */
     markStopped(): void {
         this._status = 'stopped';
+        this.stopController.abort();
     }
 }
 

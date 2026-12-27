@@ -10,6 +10,7 @@ import type { EnvironmentManager } from '../environment/EnvironmentManager';
 import type { NotificationManager } from '../notification/NotificationManager';
 import type { SystemMonitor } from '../monitor/SystemMonitor';
 import type { DesktopShell } from '../ui/DesktopShell';
+import type { SystemUiModeManager } from '../ui/modes/SystemUiModeManager';
 import type { ApplicationLauncher } from '../application/ApplicationLauncher';
 import type { SystemAlert } from '../notification/SystemAlert';
 import type { KernelConsole } from '../console/KernelConsole';
@@ -22,6 +23,8 @@ import type { PluginManager } from '../plugin/PluginManager';
 import type { LanguageManager } from '../language/LanguageManager';
 import type { ClipboardManager } from '../clipboard/ClipboardManager';
 import type { AudioManager } from '../audio/AudioManager';
+import type { SystemBootstrapConfig } from './systemConfig';
+import type { AppConsent } from '../application/AppConsent';
 
 export interface ServiceMap {
   permissions: PermissionsManager;
@@ -36,6 +39,7 @@ export interface ServiceMap {
   notificationManager: NotificationManager;
   systemMonitor: SystemMonitor;
   desktopShell: DesktopShell;
+  uiModeManager: SystemUiModeManager;
   applicationLauncher: ApplicationLauncher;
   systemAlert: SystemAlert;
   kernelConsole: KernelConsole;
@@ -43,6 +47,7 @@ export interface ServiceMap {
   systemRegistry: SystemRegistry;
   dialogManager: DialogManager;
   appInstaller: AppInstaller;
+  appConsent: AppConsent;
   pluginManager: PluginManager;
   languageManager: LanguageManager;
   clipboardManager: ClipboardManager;
@@ -56,7 +61,11 @@ export interface ValueMap {
   catalogApps: RegisteredApplication[];
   iconMap: Map<string, string>;
   loginUser: string;
+  loginSubject: string | null;
+  loginEndpoint: string;
   userKey: string;
+  systemRuntime: { name: string; version: string };
+  systemConfig: SystemBootstrapConfig;
 }
 
 class Kernel {
@@ -84,6 +93,10 @@ class Kernel {
 
   set<K extends keyof ValueMap>(key: K, value: ValueMap[K]): void {
     this.values.set(key, value);
+  }
+
+  hasValue(key: keyof ValueMap): boolean {
+    return this.values.has(key);
   }
 
   get<K extends keyof ValueMap>(key: K): ValueMap[K] {

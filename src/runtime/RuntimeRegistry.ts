@@ -98,6 +98,10 @@ class RuntimeRegistry {
         return this.runtimes.get(engine) ?? this.getDefault();
     }
 
+    getEngineForPid(pid: number): string {
+        return this.pidEngines.get(pid) ?? this.defaultEngine;
+    }
+
     /**
      * 根據 processAppId 取得負責該程序的 Runtime 實例。
      * 若未找到追蹤記錄，回傳預設引擎。

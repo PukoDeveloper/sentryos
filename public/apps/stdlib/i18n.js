@@ -187,7 +187,10 @@
 
   // 訂閱語言變更事件
   if (typeof OS !== 'undefined' && OS.subscribe && typeof OS.subscribe === 'function') {
-    OS.subscribe('language.changed');
+    var subscription = OS.subscribe('language.changed');
+    if (!subscription || !subscription.success) {
+      throw new Error('stdlib/i18n: language.changed subscription failed: ' + (subscription && subscription.error || 'UnknownError'));
+    }
   }
 
   // 攔截 onEvent，處理語言變更

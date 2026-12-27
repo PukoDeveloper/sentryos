@@ -10,6 +10,7 @@ import type { ConsoleWindowController } from '../window/types';
 import type { LanguageManager } from '../language/LanguageManager';
 import { Permissions, BUILTIN_KERNEL_CONSOLE } from '../kernel/constants';
 import { ANSI } from './AnsiParser';
+import { loadLibraryIntoRuntime } from '../environment/loadLibrary';
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -147,11 +148,20 @@ class KernelConsole {
       return;
     }
 
-    // 確保程式庫已載入到 QuickJS context
-    const source = this.environmentManager.getLibraryCode(entry.libraryId);
-    if (source) {
-      // 先嘗試載入（如果已載入，QuickJS 會跳過重複宣告）
-      this.runtime.execute(session.pid, source);
+    const loaded = loadLibraryIntoRuntime(
+      this.kernel,
+      session.pid,
+      this.userAppId,
+      BUILTIN_KERNEL_CONSOLE,
+      entry.libraryId,
+    );
+    if (!loaded.success) {
+      if (loaded.error === 'PermissionDenied') {
+        session.controller.appendLine(ANSI.RED + this.t('console.permissionDenied') + Permissions.ENV_LOAD_LIBRARY + ANSI.RESET);
+      } else {
+        session.controller.appendLine(this.t('console.libFailed') + String(loaded.data ?? loaded.error));
+      }
+      return;
     }
 
     // 在 QuickJS context 中呼叫命令處理函式（使用 JSON 安全傳遞參數，避免注入風險）
@@ -274,14 +284,19 @@ class KernelConsole {
     });
 
     this.commands.set('load', (ctx) => {
-      if (!this.checkPermission(ctx, Permissions.ENV_LOAD_LIBRARY)) return;
       const libId = ctx.args.join(' ');
       if (!libId) { ctx.writeLine(this.t('console.usage.load')); return; }
-      const source = this.environmentManager.getLibraryCode(libId);
-      if (!source) { ctx.writeLine(this.t('console.libNotFound') + libId); return; }
-      const result = this.runtime.execute(ctx.session.pid, source);
+      const result = loadLibraryIntoRuntime(
+        this.kernel,
+        ctx.session.pid,
+        this.userAppId,
+        BUILTIN_KERNEL_CONSOLE,
+        libId,
+      );
       if (result.success) {
         ctx.writeLine(this.t('console.libLoaded') + libId);
+      } else if (result.error === 'PermissionDenied') {
+        ctx.writeLine(ANSI.RED + this.t('console.permissionDenied') + Permissions.ENV_LOAD_LIBRARY + ANSI.RESET);
       } else {
         ctx.writeLine(this.t('console.libFailed') + String(result.data ?? result.error));
       }

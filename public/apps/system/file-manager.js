@@ -2,9 +2,10 @@ var _loadResult = OS.env.loadLibrary('stdlib/UI Utils');
 if (!_loadResult.success) {
   throw new Error('Failed to load UI library: ' + (_loadResult.error || 'Unknown'));
 }
+UI.useNativeComponents();
 
 // ── State ────────────────────────────────────────────────────
-var TIERS = ['sys', 'app', 'user', 'cache'];
+var TIERS = [];
 
 var state = {
   currentTier: 'app',       // 目前選中的層級
@@ -29,6 +30,31 @@ var pendingContextTarget = null;  // { type: 'file'|'folder', entry?, namespace?
 function loadUsage() {
   var result = OS.storage.storageUsage();
   state.usage = result.success ? result.data : null;
+}
+
+function loadAvailableTiers() {
+  var result = OS.storage.getStorageTiers();
+  if (!result.success || !result.data || !result.data.tiers) {
+    TIERS = ['app', 'user', 'cache'];
+    if (state.currentTier && TIERS.indexOf(state.currentTier) < 0) {
+      state.currentTier = 'app';
+    }
+    return;
+  }
+
+  TIERS = result.data.tiers.map(function (tier) {
+    return tier.name;
+  }).filter(function (tier) {
+    return !!tier;
+  });
+
+  if (TIERS.length === 0) {
+    TIERS = ['app'];
+  }
+
+  if (state.currentTier && TIERS.indexOf(state.currentTier) < 0) {
+    state.currentTier = TIERS[0];
+  }
 }
 
 function loadEntries() {
@@ -355,6 +381,7 @@ var app = UI.createApp({
   resizable: true,
   state: state,
   render: function (s, self) {
+    loadAvailableTiers();
     loadUsage();
     loadEntries();
     return renderMain(s, self);

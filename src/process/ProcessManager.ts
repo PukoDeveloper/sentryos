@@ -137,8 +137,20 @@ class ProcessManager {
         }
         const proc = this.processes.get(pid);
         if (!proc) return { success: false, error: 'NotFound' };
+        if (proc.status === 'suspended') return { success: true, data: pid };
+        const runtime = this.kernel.resolve('runtimeRegistry').getForPid(pid);
+        if (!runtime.suspendProcess || !runtime.resumeProcess) return { success: false, error: 'SuspendUnsupported' };
         proc.suspend();
-        return { success: true, data: pid };
+        try {
+            const result = runtime.suspendProcess(pid);
+            if (result.success) return { success: true, data: pid };
+            proc.resume();
+            return { success: false, error: result.error === 'ProcessBusy' ? 'ProcessBusy' : 'ProcessNotReady' };
+        } catch (error) {
+            proc.resume();
+            console.error('[ProcessManager] Runtime suspension failed:', error);
+            return { success: false, error: 'UnknownError' };
+        }
     }
 
     resume(callerAppId: string, pid: number): ProcessResult {
@@ -147,8 +159,20 @@ class ProcessManager {
         }
         const proc = this.processes.get(pid);
         if (!proc) return { success: false, error: 'NotFound' };
+        if (proc.status === 'running') return { success: true, data: pid };
+        const runtime = this.kernel.resolve('runtimeRegistry').getForPid(pid);
+        if (!runtime.resumeProcess) return { success: false, error: 'SuspendUnsupported' };
         proc.resume();
-        return { success: true, data: pid };
+        try {
+            const result = runtime.resumeProcess(pid);
+            if (result.success) return { success: true, data: pid };
+            proc.suspend();
+            return { success: false, error: 'ProcessNotReady' };
+        } catch (error) {
+            proc.suspend();
+            console.error('[ProcessManager] Runtime resume failed:', error);
+            return { success: false, error: 'UnknownError' };
+        }
     }
 
     /** 取得單一程序 */

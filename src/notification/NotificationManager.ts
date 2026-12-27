@@ -12,6 +12,7 @@ interface NotificationOptions {
     type?: NotificationType;
     duration?: number;       // ms, 0 = 不自動消失
     source?: string;         // 來源 app 名稱
+    bypassDoNotDisturb?: boolean;
 }
 
 interface NotificationEntry {
@@ -63,7 +64,7 @@ class NotificationManager {
 
     notify(options: NotificationOptions): string {
         if (!this.container) return '';
-        if (this._doNotDisturb) return '';
+        if (this._doNotDisturb && !options.bypassDoNotDisturb) return '';
 
         const id = `notif_${this.nextId++}`;
         const type = options.type ?? 'info';

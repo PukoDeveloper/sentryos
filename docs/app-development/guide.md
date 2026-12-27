@@ -2,6 +2,9 @@
 
 本文件說明如何建立新的 SentryOS 應用程式。
 
+也可以使用獨立的 [SentryOS Studio](../../apps/sentryos-studio/README.md)，
+在 SentryOS 內編輯單檔 QuickJS App、以專用 CLI 管理專案並匯出部署檔案。
+
 ---
 
 ## 應用類型總覽
@@ -79,7 +82,7 @@ Service 應用沒有視窗，在背景執行。
 
 ```javascript
 // main.js
-OS.publishHealth({ status: 'ok', uptime: 0 });
+OS.service.publishHealth({ status: 'ok', uptime: 0 });
 
 // 可使用事件 API 與其他程式溝通
 OS.emit('my-service.started', { pid: OS.pid });
@@ -161,7 +164,7 @@ globalThis.onConsoleInput = function(line) {
 
 ## Library 類應用範本
 
-Library 不面向使用者，開機時自動載入（init → 快取 → 程序結束）。其他程式可透過 `OS.loadLibrary()` 載入其程式碼。
+Library 不面向使用者，開機時自動載入（init → 快取 → 程序結束）。其他程式可透過 `OS.env.loadLibrary()` 載入其程式碼。
 
 ```javascript
 // math.js — Library 入口
@@ -226,6 +229,22 @@ globalThis.__commands['fib'] = function(args) {
 - 每次 `OS.ui.initialize()` 都會完全替換 `.window-content` 下的所有子元素
 - 傳入 `{ preserveScroll: true }` 可在重新渲染時保留捲動位置，避免使用者體驗中斷
 - stdlib 的 `UI.createApp` 在 `rerender()` 時會自動啟用 `preserveScroll`
+
+### 使用原生控制項
+
+JavaScript 與 Lua 的 `stdlib/UI Utils` 都可選擇使用 Shoelace 控制項；必須在建立 UI 前啟用：
+
+```javascript
+var result = OS.env.loadLibrary('stdlib/UI Utils');
+if (!result.success) throw new Error(result.error);
+UI.useNativeComponents();
+```
+
+啟用後，`UI.button`、`UI.input`、`UI.textarea`、`UI.checkbox`、`UI.select` 和
+`UI.progress`、`UI.separator`、`UI.badge`、無事件的 `UI.card` 及 `UI.tabs` 的按鈕使用原生元件；
+現有版面容器、回呼與未啟用的應用保持原有行為。此選項影響該程序此後建構的元件。
+輸入與選單可使用 `label` 指定無障礙名稱，未提供時使用 placeholder 或預設名稱。
+亦可直接使用 [`OS.ui.native`](./host-api.md#nativecomponent-options)。
 
 ### 事件 ID 匹配
 
@@ -339,13 +358,12 @@ globalThis.onWindowEvent = function(event) {
 
 ```javascript
 // parent main.js
-var child = OS.process.spawnChild(undefined, 'Service');
-if (child.success) {
-  OS.ipc.sendToChild(child.pid, { command: 'start' });
-}
+OS.spawnChild(undefined, 'Service').then(function(child) {
+  if (child.success) OS.sendToChild(child.pid, { command: 'start' });
+});
 
 // 讀取子程序回覆
-var messages = OS.ipc.receive();
+var messages = OS.receive();
 messages.forEach(function(msg) {
   if (msg.type === 'ipc') {
     // 處理回覆

@@ -63,6 +63,45 @@ export interface SentryPlugin {
  * 插件在 setup/teardown 中取得的上下文物件。
  * 提供事件、API 註冊、UI 元件註冊、日誌、以及 Kernel 存取。
  */
+export interface ServiceMap {
+  permissions: PermissionsManager;
+  eventBus: EventBus;
+  appManager: ApplicationManager;
+  processManager: ProcessManager;
+  runtime: IRuntime;
+  runtimeRegistry: RuntimeRegistry;
+  fileSystem: FileSystemAdapter;
+  windowManager: WindowManager;
+  environmentManager: EnvironmentManager;
+  notificationManager: NotificationManager;
+  systemMonitor: SystemMonitor;
+  desktopShell: DesktopShell;
+  uiModeManager: unknown;
+  applicationLauncher: ApplicationLauncher;
+  systemAlert: SystemAlert;
+  kernelConsole: KernelConsole;
+  networkManager: NetworkAdapter;
+  systemRegistry: SystemRegistry;
+  dialogManager: DialogManager;
+  appInstaller: unknown;
+  pluginManager: PluginManager;
+  languageManager: LanguageManager;
+  clipboardManager: unknown;
+  audioManager: unknown;
+}
+
+export interface ValueMap {
+  systemAppId: string;
+  userAppId: string;
+  bootStartTime: number;
+  catalogApps: RegisteredApplication[];
+  iconMap: Map<string, string>;
+  loginUser: string;
+  userKey: string;
+  systemRuntime: { name: string; version: string };
+  systemConfig: unknown;
+}
+
 export interface PluginContext {
   /** 插件名稱 */
   readonly pluginName: string;
@@ -75,6 +114,8 @@ export interface PluginContext {
   resolve<K extends keyof ServiceMap>(key: K): ServiceMap[K];
   /** 取得 Kernel 中的系統值 */
   get<K extends keyof ValueMap>(key: K): ValueMap[K];
+  /** 檢查 Kernel 中的系統值是否已設定 */
+  hasValue(key: keyof ValueMap): boolean;
 
   // ── Event Bus ───────────────────────────────────────────
 
@@ -147,7 +188,7 @@ export interface PluginContext {
 
   /**
    * BaseRuntime 類別參考，供進階插件直接繼承。
-   * 繼承後需自行實作 execute / evaluateInContext / destroyProcessRuntime / destroyAll。
+   * 繼承後需自行實作執行、資源管理、記憶體資訊及 invokeHandler。
    */
   readonly BaseRuntime: typeof BaseRuntime;
 
@@ -212,7 +253,7 @@ export type ApiFactory = (ctx: ApiFactoryContext) => Record<string, HostApiValue
 
 // ── UI Component Types ──────────────────────────────────────
 
-export type WindowUiEventType = 'click' | 'change' | 'submit' | 'dblclick' | 'contextmenu' | 'contextmenu-select';
+export type WindowUiEventType = 'click' | 'change' | 'submit' | 'input' | 'focus' | 'blur' | 'dblclick' | 'contextmenu' | 'contextmenu-select' | `sl-${string}`;
 
 export interface WindowUiStyle {
   className?: string;
@@ -259,6 +300,7 @@ export interface WindowUiNodePatch {
   label?: string;
   color?: string;
   rows?: number;
+  attributes?: Record<string, string | number | boolean | null>;
 }
 
 export interface WindowUiEvent {
@@ -270,6 +312,7 @@ export interface WindowUiEvent {
   value?: unknown;
   x?: number;
   y?: number;
+  detail?: Record<string, string | number | boolean | null>;
 }
 
 /** WindowManager 傳給 renderer 的渲染上下文 */
@@ -307,7 +350,25 @@ export type UiComponentApiBuilder = (...args: any[]) => Record<string, unknown>;
 export interface RuntimeResult<T> {
   success: boolean;
   data?: T;
-  error?: 'ProcessNotFound' | 'ProcessNotRunning' | 'RuntimeError' | 'PermissionDenied' | 'InvalidTarget';
+  error?: 'ProcessNotFound' | 'ProcessNotRunning' | 'RuntimeError' | 'PermissionDenied' | 'InvalidTarget' | 'InboxFull' | 'TooManyChildren';
+}
+
+export interface RuntimeMessage {
+  fromPid: number;
+  toPid: number;
+  type: 'ipc' | 'event';
+  channel: string;
+  payload: unknown;
+  timestamp: number;
+}
+
+export interface RuntimeMemoryUsage {
+  engineName: string;
+  activeProcesses: number;
+  totalModuleCacheEntries: number;
+  totalTimers: number;
+  engineMemory: Record<string, number>;
+  estimatedBytes: number;
 }
 
 /**
@@ -318,12 +379,15 @@ export interface RuntimeResult<T> {
 export interface IRuntime {
   /** 在指定 PID 的沙箱中執行程式碼 */
   execute(pid: number, code: string, timeoutMs?: number, entryPath?: string): RuntimeResult<unknown>;
+  executeBinary?(pid: number, code: ArrayBuffer, timeoutMs?: number, entryPath?: string): RuntimeResult<unknown>;
+  prepareModules?(pid: number, code: string, entryPath: string): Promise<RuntimeResult<void>>;
   /** 在已存在的程序上下文中評估程式碼（不重新注入 API） */
   evaluateInContext(pid: number, code: string): RuntimeResult<unknown>;
   /** 銷毀指定程序的 Runtime 資源 */
   destroyProcessRuntime(pid: number): void;
   /** 銷毀所有程序的 Runtime 資源 */
   destroyAll(): void;
+  getMemoryUsage(): RuntimeMemoryUsage;
   /** 派發 UI 事件到指定程序 */
   dispatchUiEvent(processAppId: string, event: Record<string, unknown>): RuntimeResult<unknown>;
   /** 派發 Console 輸入到指定程序 */
@@ -334,6 +398,7 @@ export interface IRuntime {
   dispatchFileOpen(processAppId: string, fileInfo: Record<string, unknown>): RuntimeResult<unknown>;
   /** 派發對話框結果到指定程序 */
   dispatchDialogResult(processAppId: string, result: Record<string, unknown>): RuntimeResult<unknown>;
+  deliverMessage?(message: RuntimeMessage): RuntimeResult<boolean>;
 }
 
 // ── RuntimeAdapter Interface ────────────────────────────────
@@ -361,7 +426,7 @@ export interface RuntimeAdapter {
    * AdapterRuntime 透過此方法觸發 onWindowEvent、onConsoleInput 等回呼。
    * 若指定函式不存在，應靜默回傳 `undefined`（不拋出錯誤）。
    */
-  callHandler(sandbox: unknown, handlerName: string, arg: unknown): unknown;
+  callHandler(sandbox: unknown, handlerName: string, ...args: unknown[]): unknown;
 }
 
 // ── BaseRuntime Abstract Class ──────────────────────────────
@@ -369,7 +434,7 @@ export interface RuntimeAdapter {
 
 /**
  * 引擎無關的抽象基底類別。
- * 繼承後需實作 execute / evaluateInContext / destroyProcessRuntime / destroyAll。
+ * 繼承後需實作執行、資源管理、記憶體資訊及 invokeHandler。
  * 提供的共用邏輯：
  * - 內建 API 註冊（process, event, ipc, service）
  * - API 表面建構（buildApiSurface）
@@ -387,20 +452,21 @@ export declare abstract class BaseRuntime implements IRuntime {
   abstract evaluateInContext(pid: number, code: string): RuntimeResult<unknown>;
   abstract destroyProcessRuntime(pid: number): void;
   abstract destroyAll(): void;
+  abstract getMemoryUsage(): RuntimeMemoryUsage;
 
   dispatchUiEvent(processAppId: string, event: Record<string, unknown>): RuntimeResult<unknown>;
   dispatchConsoleInput(processAppId: string, line: string): RuntimeResult<unknown>;
   dispatchKeyboardEvent(processAppId: string, event: Record<string, unknown>): RuntimeResult<unknown>;
   dispatchFileOpen(processAppId: string, fileInfo: Record<string, unknown>): RuntimeResult<unknown>;
   dispatchDialogResult(processAppId: string, result: Record<string, unknown>): RuntimeResult<unknown>;
+  deliverMessage(message: RuntimeMessage): RuntimeResult<boolean>;
 
   /**
    * 事件派發核心（Template Method）。
    * 在指定 PID 的沙箱中呼叫全域 handler 函式。
-   * 預設實作產生 JavaScript 程式碼字串（適用於 QuickJS/ScriptRuntime），
-   * 非 JS 引擎的子類別應覆寫此方法以使用原生函式呼叫。
+   * 各引擎必須使用自己的原生函式呼叫實作此方法。
    */
-  protected invokeHandler(pid: number, handlerName: string, arg: unknown): RuntimeResult<unknown>;
+  protected abstract invokeHandler(pid: number, handlerName: string, ...args: unknown[]): RuntimeResult<unknown>;
   /** 根據程序權限建構完整的 Host API 表面（引擎內建 + 中央 Host API） */
   protected buildApiSurface(process: ProcessView): Record<string, HostApiValue>;
   /** 正規化回傳值為可序列化的 HostApiValue */
@@ -495,6 +561,7 @@ export interface RegisteredApplication extends Application {
   autoStart: boolean;
   hidden: boolean;
   engine?: string;
+  entryFormat?: 'text' | 'binary';
 }
 
 export interface ApplicationManager {
@@ -657,8 +724,8 @@ export interface EnvironmentManager {
   getVariable(key: string): string | undefined;
   removeVariable(key: string): boolean;
   getAllVariables(): Record<string, string>;
-  registerLibrary(libraryId: string, code: string): void;
-  getLibraryCode(libraryId: string): string | undefined;
+  registerLibrary(libraryId: string, code: string, engine?: string): void;
+  getLibraryCode(libraryId: string, engine?: string): string | undefined;
   hasLibrary(libraryId: string): boolean;
   getLibraryIds(): string[];
   registerCommand(name: string, entry: Omit<CommandEntry, 'name'>): void;
@@ -716,13 +783,14 @@ export interface LaunchContext {
   type: 'Service' | 'Window' | 'Console' | 'Library';
   callerAppId?: string;
   fileArgs?: Record<string, unknown>;
+  parentPid?: number;
 }
 
 export interface ApplicationLauncher {
   getConsoleControllers(): Map<string, ConsoleWindowController>;
   terminateApplication(processAppId: string, reason: string): void;
   focusExistingInstance(appDefId: string): void;
-  launchApplication(context: LaunchContext): Promise<void>;
+  launchApplication(context: LaunchContext): Promise<{ success: boolean; pid?: number; error?: string }>;
   launchKernelConsole(appDefId: string, appName: string, icon?: string): Promise<void>;
 }
 
@@ -875,6 +943,7 @@ export interface RuntimeRegistry {
   unbindProcess(pid: number, processAppId: string): void;
   /** 根據 PID 取得負責的 Runtime */
   getForPid(pid: number): IRuntime;
+  getEngineForPid(pid: number): string;
   /** 根據 processAppId 取得負責的 Runtime */
   getForProcessAppId(processAppId: string): IRuntime;
 }

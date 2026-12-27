@@ -1,12 +1,12 @@
-// ── ScriptRuntime 型別定義 ──────────────────────────────────
+// ── Runtime 共用型別定義 ────────────────────────────────────
 import type { AppType } from '../kernel/constants';
-import type { QuickJSRuntime, QuickJSContext, QuickJSHandle } from 'quickjs-emscripten';
 
 type ProcessType = AppType;
 
 type RuntimeError =
     | 'ProcessNotFound'
     | 'ProcessNotRunning'
+    | 'ProcessBusy'
     | 'RuntimeError'
     | 'PermissionDenied'
     | 'InvalidTarget'
@@ -30,8 +30,7 @@ type ProcessView = {
 };
 
 type HostApiValue = string | number | boolean | null | undefined | HostApiValue[] | { [k: string]: HostApiValue } | HostApiFunction;
-// HostApiFunction uses `any[]` intentionally: these functions are called through the QuickJS
-// bridge which converts all values, so specific param types cannot be enforced here.
+// Host API factories expose functions with diverse argument types to runtime bridges.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type HostApiFunction = (...args: any[]) => unknown;
 type ApiFactoryContext = {
@@ -57,28 +56,6 @@ type BaseProcessState = {
     entryPath: string | null;
 };
 
-/** QuickJS 引擎的完整程序狀態（繼承自 BaseProcessState）。 */
-type RuntimeProcess = BaseProcessState & {
-    runtime: QuickJSRuntime;
-    context: QuickJSContext;
-    /** 模組快取：已載入模組的路徑 → 匯出值 */
-    moduleCache: Map<string, QuickJSHandle>;
-    /** imports() 是否已注入 */
-    importsInjected?: boolean;
-    /** 已註冊的 host-side timer ID 集合（用於 process 銷毀時清理） */
-    timers: Set<number>;
-    /** timer 順序 ID → host timer ID 對應 */
-    timerMap: Map<number, number>;
-    /** timer 順序 ID → QuickJS callback handle 對應（銷毀時需 dispose） */
-    timerCallbacks: Map<number, QuickJSHandle>;
-    /** timer 順序 ID 計數器 */
-    timerNextId: number;
-    /** 已回收可復用的 timer guest ID */
-    timerFreeIds?: number[];
-};
-
-type ResponseType = 'text' | 'json' | 'javascript';
-
 /**
  * 插件用的 Runtime 適配器介面。
  * 只需提供沙箱的建立/注入/執行/銷毀，
@@ -102,7 +79,7 @@ type RuntimeAdapter = {
      * 避免產生語言特定的程式碼字串。
      * 若指定函式不存在，應靜默回傳 `undefined`（不拋出錯誤）。
      */
-    callHandler(sandbox: unknown, handlerName: string, arg: unknown): unknown;
+    callHandler(sandbox: unknown, handlerName: string, ...args: unknown[]): unknown;
 };
 
 /** 單一 Runtime 引擎的記憶體使用量快照。 */
@@ -128,8 +105,6 @@ export type {
     ApiFactory,
     Message,
     BaseProcessState,
-    RuntimeProcess,
-    ResponseType,
     RuntimeAdapter,
     RuntimeMemoryUsage,
 
