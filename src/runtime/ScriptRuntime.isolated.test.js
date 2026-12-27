@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { EventBus } from '../events/EventBus';
 import { Kernel } from '../kernel/Kernel';
@@ -57,6 +58,6 @@ describe('isolated QuickJS execution budgets', () => {
       child.once('close', code => { clearTimeout(timeout); resolveExit({ code, output }); });
     });
     expect(outcome.code, outcome.output).toBe(0);
-    expect(outcome.output).toMatch(/Tests\s+1 passed/);
+    expect(stripVTControlCharacters(outcome.output)).toMatch(/Tests\s+1 passed/);
   }, 15000);
 });
