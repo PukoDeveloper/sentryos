@@ -17,6 +17,7 @@ test-results
 
 # Plugins (installed separately)
 public/plugins/*.js
+!public/plugins/automation.js
 
 # Editor directories and files
 .vscode/*

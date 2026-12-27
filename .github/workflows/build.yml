@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本標籤（例如 v1.0.0），留空則使用 commit SHA'
+        description: '發布版本標籤'
         required: false
-        default: ''
+        default: 'v1.0.0'
       plugin_artifact_run:
         description: '選填：本儲存庫中受信任的實驗性插件 artifact 所屬 Actions run ID'
         required: false
@@ -42,7 +42,7 @@ jobs:
         run: npm ci
 
       - name: Build
-        run: npm run build
+        run: npm run build:release
 
       - name: Report optional experimental runtime plugins
         run: |

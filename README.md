@@ -65,6 +65,12 @@ npm run test:e2e
 npm run preview
 ```
 
+### 最小核心正式版
+
+正式發布使用固定版本 **1.0.0**。執行 `npm run build:release` 會產生可部署的 `dist/` 靜態網站；該版本不打包任何內建 APP 或 Plugin，應用程式與插件目錄均為空。GitHub Actions 的建置 artifact 也使用此最小核心設定。
+
+部署前，請在網站根目錄設定 `auth.config.json`，指向可用的 HTTPS 認證服務；未設定時登入會被拒絕。正式版不包含開發用測試登入或範例認證端點。
+
 開發伺服器預設只監聽 `127.0.0.1`。當 `public/auth.config.json` 不存在時，
 `npm run dev` 會自動啟動本機測試登入端點，並在終端機顯示臨時密碼。
 登入名稱是 `developer`（可在登入畫面點選名稱旁的編輯按鈕），密碼每次重啟後都會變更。

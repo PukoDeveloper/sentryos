@@ -164,6 +164,25 @@ context.emit('my-plugin.custom-event', { key: 'value' });
 
 需要對應的 `event.subscribe.<eventName>` 和 `event.emit.<eventName>` 權限。
 
+## SentryOS Automation 插件
+
+內建 `/plugins/automation.js` 提供受限的工作流程 API：依序啟動已安裝的非 Library App，並可在步驟間等待。每次最多 50 個步驟、單次等待最多 10 秒、整個流程最多 30 秒；不接受任意 JavaScript，也不會繞過啟動 App 的權限或同意檢查。
+
+呼叫端需取得 `shell.launch` 權限。若要在自動化期間暫時阻擋 SentryOS 頁面上的操作，App 還必須取得 `automation.block-user-input` 權限；此選項預設關閉。阻擋期間，使用者可隨時按 `Esc` 或點選停止按鈕，流程結束或逾時也會解除阻擋。瀏覽器自身的介面與快捷鍵不受此插件控制。
+
+```js
+const result = await OS.automation.run([
+  { action: 'launch', appId: 'example-app' },
+  { action: 'wait', ms: 500 },
+], { blockUser: true });
+
+if (!result.success) {
+  console.log(`Automation stopped: ${result.error}`);
+}
+```
+
+使用 `blockUser: true` 的 App 應在 manifest 的 `optionalPermissions` 中宣告 `automation.block-user-input`，並確保有 `shell.launch`；系統會依既有權限審查流程處理。
+
 ### Host API 註冊
 
 透過 `registerApi()` 將自訂 API 注入沙箱中的 `OS` 全域物件：

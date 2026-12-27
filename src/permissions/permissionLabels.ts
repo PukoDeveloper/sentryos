@@ -40,6 +40,7 @@ const labels: Record<string, Labels> = {
   'shell.launch': ['透過系統終端啟動 App', 'Launch apps through the shell', 'シェルからアプリを起動'],
   'shell.windows': ['查看系統視窗', 'View system windows', 'システムウィンドウを表示'],
   'shell.sysinfo': ['查看系統資訊', 'View system information', 'システム情報を表示'],
+  'automation.block-user-input': ['在自動化期間暫時阻擋操作', 'Temporarily block interaction during automation', '自動化中の操作を一時的にブロック'],
   'notification.send': ['傳送通知', 'Send notifications', '通知を送信'],
   'monitor.read': ['查看系統監控資訊', 'View system diagnostics', 'システム診断情報を表示'],
   'settings.read': ['讀取系統設定', 'Read system settings', 'システム設定を読み取る'],

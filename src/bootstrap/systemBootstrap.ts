@@ -29,7 +29,7 @@ import { registerAllHostApis } from '../api';
 import { bios } from '../ui/Bios';
 import { lockScreen } from '../ui/LockScreen';
 import { AuthProvider } from '../auth/AuthProvider';
-import { Events, USER_DEFAULT_PERMISSIONS, BUILTIN_KERNEL_CONSOLE } from '../kernel/constants';
+import { Events, USER_DEFAULT_PERMISSIONS, BUILTIN_KERNEL_CONSOLE, OS_VERSION } from '../kernel/constants';
 import { PluginManager } from '../plugin/PluginManager';
 import { LanguageManager } from '../language/LanguageManager';
 import { desktopShellPack, systemAlertPack, bootstrapPack, kernelConsolePack, appInstallerPack, backupPack } from '../language/systemPacks';
@@ -178,14 +178,14 @@ async function bootstrapSystem(config: SystemBootstrapConfig = {}): Promise<void
   // Register built-in kernel console as a native application
   appManager.registerBuiltin(BUILTIN_KERNEL_CONSOLE, {
     name: 'System Terminal',
-    version: '1.0.0',
+    version: OS_VERSION,
     permissions: consolePermissions,
     maxInstances: 8,
   });
 
   const kernelConsoleEntry: RegisteredApplication = {
     name: 'System Terminal',
-    version: '1.0.0',
+    version: OS_VERSION,
     permissions: consolePermissions,
     maxInstances: 8,
     appId: BUILTIN_KERNEL_CONSOLE,

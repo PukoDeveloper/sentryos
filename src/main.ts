@@ -4,6 +4,7 @@ import '@shoelace-style/shoelace/dist/themes/dark.css';
 import './style.css';
 import { bootstrapSystem } from './bootstrap/systemBootstrap';
 import { bios } from './ui/Bios';
+import { OS_VERSION } from './kernel/constants';
 import type { SystemBootstrapConfig } from './kernel/systemConfig';
 
 document.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -11,7 +12,7 @@ document.addEventListener('contextmenu', (e) => e.preventDefault());
 const systemBootstrapConfig: SystemBootstrapConfig = {
   system: {
     name: 'SentryOS',
-    version: '1.0.0',
+    version: OS_VERSION,
   },
   storage: {
     totalCapacity: 16 * 1024 * 1024,
